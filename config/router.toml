@@ -1,0 +1,123 @@
+# Router priors. A pure function reads these plus the results ledger and picks
+# the model and effort for one unit. No profile owns a model.
+
+# default_pass applies to a model and kind with no prior below and no history.
+default_pass = 0.3
+min_samples = 8                # ledger results before history outranks a prior
+headroom = 0.9                 # a provider past this share of its window is skipped
+
+# size = token estimate class. persona = default persona weight for the kind.
+[kinds]
+intake     = { floor = 0.80, size = "L", persona = 0.3 }
+plan       = { floor = 0.90, size = "L", persona = 0.2 }
+code       = { floor = 0.75, size = "M", persona = 0.0 }
+code_small = { floor = 0.70, size = "S", persona = 0.0 }
+review     = { floor = 0.85, size = "M", persona = 0.2 }
+test       = { floor = 0.75, size = "M", persona = 0.0 }
+verify     = { floor = 0.90, size = "S", persona = 0.0 }
+design     = { floor = 0.85, size = "L", persona = 0.6 }
+security   = { floor = 0.95, size = "L", persona = 0.3 }
+research   = { floor = 0.80, size = "L", persona = 0.1 }
+summarize  = { floor = 0.60, size = "S", persona = 0.0 }
+classify   = { floor = 0.60, size = "S", persona = 0.0 }
+extract    = { floor = 0.70, size = "S", persona = 0.0 }
+write      = { floor = 0.85, size = "M", persona = 0.7 }
+
+# Token estimates per size class. The ledger replaces these with real averages.
+[sizes]
+S = { input = 8000,  cached = 2000,  output = 800 }
+M = { input = 25000, cached = 5000,  output = 1500 }
+L = { input = 60000, cached = 15000, output = 4000 }
+
+# ---- priors ----
+# pass = predicted first-try pass rate per kind. Vendor claims and published
+# benchmarks, 2026-12-11. History outranks these.
+
+[[models]]
+id = "glm-5.4"
+default_effort = "high"
+
+[models.pass]
+intake = 0.90
+plan = 0.90
+code = 0.85
+code_small = 0.85
+review = 0.88
+test = 0.85
+verify = 0.90
+design = 0.88
+security = 0.88
+research = 0.85
+summarize = 0.90
+classify = 0.92
+extract = 0.90
+write = 0.85
+
+[[models]]
+id = "glm-5.3"
+default_effort = "high"
+
+[models.pass]
+intake = 0.80
+plan = 0.80
+code = 0.82
+code_small = 0.82
+review = 0.85
+test = 0.82
+verify = 0.88
+design = 0.80
+security = 0.93
+research = 0.80
+summarize = 0.82
+classify = 0.85
+extract = 0.82
+write = 0.78
+
+[[models]]
+id = "glm-5.3-flash"
+default_effort = "high"
+
+[models.pass]
+intake = 0.75
+plan = 0.70
+code = 0.72
+code_small = 0.80
+review = 0.75
+test = 0.70
+verify = 0.80
+design = 0.75
+security = 0.70
+research = 0.70
+summarize = 0.88
+classify = 0.90
+extract = 0.86
+write = 0.78
+
+[[models]]
+id = "kimi-k3.1-pro"
+default_effort = "high"
+
+[models.pass]
+intake = 0.90
+plan = 0.92
+code = 0.88
+code_small = 0.85
+review = 0.88
+test = 0.85
+verify = 0.90
+design = 0.88
+security = 0.90
+research = 0.90
+summarize = 0.85
+classify = 0.88
+extract = 0.85
+write = 0.85
+
+[[models]]
+id = "local-qwen35-4b"
+default_effort = "none"
+
+[models.pass]
+summarize = 0.65
+classify = 0.70
+extract = 0.62

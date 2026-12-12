@@ -1,0 +1,1561 @@
+//! The model. Two halves.
+//!
+//! [`Live`] is everything the stream may append to. [`Boss`] is everything only
+//! a key may change. The reducer takes `&mut Live` and cannot reach the other
+//! half, so hands off the keyboard holds by construction and not by care.
+//! [shelf: .agents/views-and-hotkeys]
+
+use std::collections::VecDeque;
+use std::time::{Duration, Instant};
+
+use sweatshop_core::event::{AgentId, Charge, Event};
+use sweatshop_core::tools::HISTORY_BYTES;
+
+use crate::composer::Composer;
+use crate::keymap::{Action, Keymap, Match, Section};
+use crate::keys::{Input, Key};
+use crate::wrap::Wrapped;
+
+/// How long a partly typed chord waits for its next key.
+pub const CHORD_MS: u64 = 300;
+/// The reasoning column keeps this much of the stream.
+const REASONING_CHARS: usize = 16_000;
+/// A notice stays this long, longer when it has many lines.
+pub const NOTICE_MS: u64 = 4_000;
+/// How long a landed block keeps its flash. The theme names the real number.
+pub const FLASH_MS: u64 = 800;
+/// Fresh stream characters are dated in steps this wide.
+const MARK_MS: u64 = 25;
+/// Only this much of a reply on its way in is wrapped on a draw.
+const LIVE_WINDOW: usize = 6_000;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Mode {
+    Normal,
+    Insert,
+    Command,
+}
+
+impl Mode {
+    pub fn word(self) -> &'static str {
+        match self {
+            Mode::Normal => "NORMAL",
+            Mode::Insert => "INSERT",
+            Mode::Command => "COMMAND",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum View {
+    Desk,
+    Catwalk,
+    Micromanage,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Focus {
+    Transcript,
+    Composer,
+    Floor,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AgentState {
+    Idle,
+    Running,
+    NeedsYou,
+    Stalled,
+    Benched,
+    Done,
+}
+
+impl AgentState {
+    /// Every state has a word. Color is never the only signal.
+    pub fn word(self) -> &'static str {
+        match self {
+            AgentState::Idle => "idle",
+            AgentState::Running => "running",
+            AgentState::NeedsYou => "needs you",
+            AgentState::Stalled => "stalled",
+            AgentState::Benched => "benched",
+            AgentState::Done => "done",
+        }
+    }
+
+    /// Lower sorts first. Trouble goes to the top of the Shop Floor.
+    pub fn rank(self) -> u8 {
+        match self {
+            AgentState::NeedsYou => 0,
+            AgentState::Stalled => 1,
+            AgentState::Running => 2,
+            AgentState::Benched => 3,
+            AgentState::Idle => 4,
+            AgentState::Done => 5,
+        }
+    }
+
+    /// These move, so the clock runs while any agent is in one.
+    pub fn animates(self) -> bool {
+        matches!(self, AgentState::Running | AgentState::NeedsYou | AgentState::Stalled)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Block {
+    User { id: String, text: String },
+    Assistant { text: String, done: bool },
+    Tool { tool: String, ok: bool, summary: String },
+    File { path: String, added: u64, removed: u64 },
+    SignOff { id: String, title: String, detail: String, resolved: Option<bool> },
+    Note { text: String },
+}
+
+/// The last change an agent made, and when. The diff pane and its flash read this.
+#[derive(Clone, Debug)]
+pub struct Patch {
+    pub path: String,
+    pub patch: String,
+    pub added: u64,
+    pub removed: u64,
+    pub at: Instant,
+}
+
+pub struct Thread {
+    pub agent: AgentId,
+    pub name: String,
+    pub model: String,
+    pub effort: String,
+    pub persona: f64,
+    pub state: AgentState,
+    pub blocks: Vec<Block>,
+    /// The reply on its way in. It becomes a block when the Assistant event lands.
+    pub live_text: String,
+    pub reasoning: String,
+    /// The one line that says what the agent is doing right now.
+    pub now: String,
+    pub spent: Charge,
+    pub turns: u32,
+    pub started: Option<Instant>,
+    pub last_beat: Instant,
+    pub patch: Option<Patch>,
+    pub flags: Vec<String>,
+    /// True once the agent has ever run. Idle threads with no work get no tile.
+    pub has_work: bool,
+    /// Input tokens of the last model call. What the provider metered, not an estimate.
+    pub context: u64,
+    /// When each block landed, beside `blocks`. Drives the flash.
+    pub times: Vec<Instant>,
+    /// Where the stream added characters, and when. The newest ones invert.
+    pub marks: VecDeque<(usize, Instant)>,
+    /// Wrapped lines of landed blocks, per width. A landed block never changes.
+    pub cache: Vec<Option<(u16, Wrapped)>>,
+}
+
+impl Thread {
+    pub fn new(agent: AgentId, name: &str, model: &str, effort: &str, now: Instant) -> Thread {
+        Thread {
+            agent,
+            name: name.to_string(),
+            model: model.to_string(),
+            effort: effort.to_string(),
+            persona: 0.0,
+            state: AgentState::Idle,
+            blocks: Vec::new(),
+            live_text: String::new(),
+            reasoning: String::new(),
+            now: String::new(),
+            spent: Charge::default(),
+            turns: 0,
+            started: None,
+            last_beat: now,
+            patch: None,
+            flags: Vec::new(),
+            has_work: false,
+            context: 0,
+            times: Vec::new(),
+            marks: VecDeque::new(),
+            cache: Vec::new(),
+        }
+    }
+
+    pub fn elapsed(&self, now: Instant) -> Duration {
+        self.started.map(|s| now.saturating_duration_since(s)).unwrap_or_default()
+    }
+
+    pub fn is_busy(&self) -> bool {
+        matches!(self.state, AgentState::Running | AgentState::NeedsYou)
+    }
+
+    /// Where the display of a reply on its way in starts. Only the tail is ever
+    /// wrapped on a draw, so a long stream costs the same as a short one. The
+    /// block that lands holds the whole reply.
+    pub fn live_from(&self) -> usize {
+        let len = self.live_text.len();
+        if len <= LIVE_WINDOW {
+            return 0;
+        }
+        let mut cut = len - LIVE_WINDOW;
+        while !self.live_text.is_char_boundary(cut) {
+            cut += 1;
+        }
+        // A row after a hard break wraps on its own, so the tail wraps true.
+        if let Some(at) = self.live_text[..cut].rfind('\n') {
+            return at + 1;
+        }
+        // No break nearby. Start on a word so none is cut in half.
+        match self.live_text[cut..].find(' ') {
+            Some(at) if at < 400 => cut + at + 1,
+            _ => cut,
+        }
+    }
+
+    /// How far past its turn estimate this run is. Orange past it, red well past.
+    /// With no work order the estimate is two thirds of the turn cap.
+    pub fn turn_heat(&self, cap: u32) -> Heat {
+        if self.turns == 0 || cap == 0 {
+            return Heat::Plain;
+        }
+        let ratio = self.turns as f64 / (cap as f64 * 2.0 / 3.0);
+        if ratio >= 1.5 { Heat::Hot } else if ratio >= 1.0 { Heat::Warm } else { Heat::Plain }
+    }
+}
+
+/// How far a run has outrun its estimate. Color on top of the number, never instead of it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Heat {
+    Plain,
+    Warm,
+    Hot,
+}
+
+/// What the paged popup holds. The hotkeys or the commands. Both come from
+/// data, so neither can drift from what the keys do.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Sheet {
+    Hotkeys,
+    Commands,
+}
+
+/// A sign-off waiting for the boss.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SignOffItem {
+    pub id: String,
+    pub agent: AgentId,
+    pub tool: String,
+    pub title: String,
+    pub detail: String,
+}
+
+/// Lists the boss picks from. The runtime fills them in.
+#[derive(Clone, Debug, Default)]
+pub struct Info {
+    pub models: Vec<(String, Vec<String>)>,
+    pub staff: Vec<(String, String, String)>,
+    pub shifts: Vec<(String, String)>,
+    /// The folder the shop is working in. Named on an empty desk.
+    pub project: String,
+}
+
+/// Everything the stream is allowed to append to.
+pub struct Live {
+    pub threads: Vec<Thread>,
+    pub tray: Vec<SignOffItem>,
+    pub notice: Option<(String, Instant)>,
+    pub info: Info,
+    pub shift: String,
+    pub private: bool,
+    /// When the last block landed anywhere. Drives the flash.
+    pub landed: Option<Instant>,
+}
+
+impl Live {
+    pub fn thread(&self, agent: &AgentId) -> Option<&Thread> {
+        self.threads.iter().find(|t| t.agent == *agent)
+    }
+
+    fn thread_mut(&mut self, agent: &AgentId, model: &str, now: Instant) -> &mut Thread {
+        if !self.threads.iter().any(|t| t.agent == *agent) {
+            self.threads.push(Thread::new(agent.clone(), &shown_name(agent), model, "high", now));
+        }
+        let index = self.threads.iter().position(|t| t.agent == *agent).unwrap_or(0);
+        &mut self.threads[index]
+    }
+
+    pub fn total(&self) -> Charge {
+        self.threads.iter().fold(Charge::default(), |sum, t| sum + t.spent)
+    }
+
+    pub fn anyone_busy(&self) -> bool {
+        self.threads.iter().any(Thread::is_busy)
+    }
+
+    pub fn animating(&self, now: Instant) -> bool {
+        let fresh = self.landed.is_some_and(|at| now < at + Duration::from_millis(FLASH_MS));
+        fresh
+            || self.threads.iter().any(|t| {
+                t.state.animates() || t.patch.as_ref().is_some_and(|p| now < p.at + Duration::from_millis(FLASH_MS))
+            })
+    }
+
+    /// The threads the Shop Floor lists, in the order it lists them.
+    pub fn floor_rows(&self) -> Vec<usize> {
+        self.floor()
+    }
+
+    /// The Shop Floor rows, trouble first, then by state, then by name.
+    pub fn floor(&self) -> Vec<usize> {
+        let mut rows: Vec<usize> = (0..self.threads.len()).collect();
+        rows.sort_by(|a, b| {
+            let (a, b) = (&self.threads[*a], &self.threads[*b]);
+            a.state.rank().cmp(&b.state.rank()).then_with(|| a.name.cmp(&b.name))
+        });
+        rows
+    }
+}
+
+/// The reducer. It can append to the transcript, the Shop Floor, and the tray.
+/// That is all it can reach.
+pub fn reduce(live: &mut Live, event: &Event, now: Instant) {
+    match event {
+        Event::User { id, agent, text } => {
+            let thread = live.thread_mut(agent, "", now);
+            // The same message may come round again on a replay. Its id says so.
+            if !thread.blocks.iter().any(|b| matches!(b, Block::User { id: seen, .. } if seen == id)) {
+                push_block(thread, Block::User { id: id.clone(), text: display(text) }, now);
+            }
+        }
+        Event::Assistant { agent, model, reasoning, text, tool_calls, stop, .. } => {
+            let thread = live.thread_mut(agent, model, now);
+            if !reasoning.is_empty() && !thread.reasoning.ends_with(reasoning.as_str()) {
+                push_reasoning(thread, reasoning);
+            }
+            if thread.live_text != *text {
+                thread.live_text = text.clone();
+            }
+            if !text.is_empty() {
+                let text = std::mem::take(&mut thread.live_text);
+                push_block(thread, Block::Assistant { text, done: true }, now);
+            } else {
+                thread.live_text.clear();
+            }
+            // The authoritative text replaced the stream. Its dates mean nothing now.
+            thread.marks.clear();
+            if tool_calls.is_empty() && *stop == sweatshop_core::event::StopReason::Length {
+                thread.now = "hit the output cap".into();
+            }
+        }
+        Event::ReasoningDelta { agent, text } => {
+            let thread = live.thread_mut(agent, "", now);
+            push_reasoning(thread, &tidy(text));
+            if thread.now != "thinking" {
+                thread.now = "thinking".into();
+            }
+        }
+        Event::TextDelta { agent, text } => {
+            let thread = live.thread_mut(agent, "", now);
+            if thread.live_text.len() < HISTORY_BYTES * 4 {
+                thread.live_text.push_str(&tidy(text));
+                mark(thread, now);
+                thread.now = "writing".into();
+            }
+        }
+        Event::ToolArgsDelta { agent, text, .. } => {
+            let thread = live.thread_mut(agent, "", now);
+            thread.now = text.chars().take(80).collect();
+        }
+        Event::ToolResult { agent, tool, ok, summary, .. } => {
+            let thread = live.thread_mut(agent, "", now);
+            push_block(thread, Block::Tool { tool: tool.clone(), ok: *ok, summary: summary.clone() }, now);
+            thread.now = summary.chars().take(80).collect();
+            if !ok {
+                set_flag(thread, "tool error", true);
+            }
+        }
+        Event::FileChange { agent, path, patch, added, removed, .. } => {
+            let thread = live.thread_mut(agent, "", now);
+            let shown = path.rsplit('/').take(3).collect::<Vec<_>>().into_iter().rev().collect::<Vec<_>>().join("/");
+            push_block(thread, Block::File { path: shown.clone(), added: *added, removed: *removed }, now);
+            thread.patch = Some(Patch { path: shown, patch: patch.clone(), added: *added, removed: *removed, at: now });
+            thread.now = format!("edited, +{added} -{removed}");
+        }
+        Event::AgentStarted { agent, model, effort, persona } => {
+            let thread = live.thread_mut(agent, model, now);
+            thread.state = AgentState::Running;
+            thread.started = Some(now);
+            thread.last_beat = now;
+            thread.model = model.clone();
+            if !effort.is_empty() {
+                thread.effort = effort.clone();
+            }
+            thread.persona = *persona;
+            thread.has_work = true;
+            thread.flags.clear();
+        }
+        Event::AgentStopped { agent, reason } => {
+            let thread = live.thread_mut(agent, "", now);
+            thread.state = if reason.starts_with("stalled") { AgentState::Stalled } else { AgentState::Done };
+            thread.now = reason.chars().take(80).collect();
+            if reason != "done" {
+                push_block(thread, Block::Note { text: format!("stopped. {reason}") }, now);
+            }
+            if !thread.live_text.is_empty() {
+                let text = std::mem::take(&mut thread.live_text);
+                push_block(thread, Block::Assistant { text, done: false }, now);
+            }
+            thread.marks.clear();
+        }
+        Event::SignOff { id, agent, tool, title, detail } => {
+            let thread = live.thread_mut(agent, "", now);
+            thread.state = AgentState::NeedsYou;
+            thread.now = format!("needs you. {title}");
+            push_block(thread, Block::SignOff { id: id.clone(), title: title.clone(), detail: detail.clone(), resolved: None }, now);
+            if !live.tray.iter().any(|s| s.id == *id) {
+                live.tray.push(SignOffItem { id: id.clone(), agent: agent.clone(), tool: tool.clone(), title: title.clone(), detail: detail.clone() });
+            }
+        }
+        Event::SignOffResolved { id, approved } => {
+            live.tray.retain(|s| s.id != *id);
+            for thread in &mut live.threads {
+                for block in &mut thread.blocks {
+                    if let Block::SignOff { id: block_id, resolved, .. } = block {
+                        if block_id == id {
+                            *resolved = Some(*approved);
+                        }
+                    }
+                }
+                if thread.state == AgentState::NeedsYou {
+                    thread.state = AgentState::Running;
+                    thread.now = if *approved { "gate opened, back to work".into() } else { "gate stayed closed".into() };
+                }
+            }
+        }
+        Event::Usage { agent, charge, usage, effort, .. } => {
+            let thread = live.thread_mut(agent, "", now);
+            thread.spent += *charge;
+            thread.turns += 1;
+            thread.context = usage.input;
+            if !effort.is_empty() {
+                thread.effort = effort.clone();
+            }
+        }
+        Event::Heartbeat { agent } => {
+            let thread = live.thread_mut(agent, "", now);
+            thread.last_beat = now;
+        }
+        Event::Flag { agent, flag, on } => {
+            let thread = live.thread_mut(agent, "", now);
+            set_flag(thread, flag, *on);
+        }
+        Event::Notice { text } => live.notice = Some((text.clone(), now)),
+        Event::WorkOrder { .. } | Event::Intake { .. } | Event::Goal { .. } => {}
+        Event::Jev { .. } | Event::Idle => {}
+    }
+}
+
+fn set_flag(thread: &mut Thread, flag: &str, on: bool) {
+    thread.flags.retain(|f| f != flag);
+    if on {
+        thread.flags.push(flag.to_string());
+    }
+}
+
+/// A block lands. Its lines are wrapped on the next draw and stay wrapped.
+fn push_block(thread: &mut Thread, block: Block, now: Instant) {
+    thread.blocks.push(block);
+    thread.times.push(now);
+    thread.cache.push(None);
+}
+
+/// Date the characters that just arrived. One date per step, so a long stream
+/// holds a short list and never a date per character.
+fn mark(thread: &mut Thread, now: Instant) {
+    if thread.marks.back().is_some_and(|(_, at)| now.duration_since(*at).as_millis() < MARK_MS as u128) {
+        return;
+    }
+    thread.marks.push_back((thread.live_text.len(), now));
+    while thread
+        .marks
+        .front()
+        .is_some_and(|(_, at)| now.duration_since(*at) > Duration::from_millis(2 * FLASH_MS))
+    {
+        thread.marks.pop_front();
+    }
+}
+
+/// A stream can hand back anything. A control character never reaches a row.
+fn tidy(text: &str) -> String {
+    text.chars().map(|c| if c == '\t' { ' ' } else if c.is_control() && c != '\n' { ' ' } else { c }).collect()
+}
+
+/// How an agent is named on screen. A contractor badge reads uppercase.
+fn shown_name(agent: &AgentId) -> String {
+    match agent.0.strip_prefix("c-") {
+        Some(number) if number.chars().all(|c| c.is_ascii_digit()) => format!("C-{number}"),
+        _ => agent.0.clone(),
+    }
+}
+
+fn push_reasoning(thread: &mut Thread, text: &str) {
+    thread.reasoning.push_str(text);
+    if thread.reasoning.len() > REASONING_CHARS {
+        let cut = thread.reasoning.len() - REASONING_CHARS;
+        let safe = thread.reasoning.char_indices().find(|(i, _)| *i >= cut).map(|(i, _)| i).unwrap_or(cut);
+        thread.reasoning.drain(..safe);
+    }
+}
+
+/// What the boss typed, without the index and shelf sections that rode along.
+fn display(context: &str) -> String {
+    match context.find("\n\n## ") {
+        Some(at) => context[..at].to_string(),
+        None => context.to_string(),
+    }
+}
+
+/// Everything only a key may change.
+pub struct Boss {
+    pub mode: Mode,
+    pub view: View,
+    /// Where Esc climbs back to.
+    pub trail: Vec<View>,
+    pub focus: Focus,
+    pub composer: Composer,
+    pub command: Composer,
+    pub command_history: Vec<String>,
+    pub history_at: usize,
+    pub keymap: Keymap,
+    pub pending: Vec<Key>,
+    pub pending_since: Option<Instant>,
+    pub hints: Vec<(String, String)>,
+    pub floor_open: bool,
+    pub floor_cursor: usize,
+    pub tray_open: bool,
+    pub tray_cursor: usize,
+    pub sheet_open: bool,
+    pub sheet: Sheet,
+    pub sheet_page: usize,
+    /// The boss's setting. Every fade becomes a plain step.
+    pub reduce_motion: bool,
+    /// The turn cap of one run, from the shop file. Turns past two thirds of it run warm.
+    pub turn_cap: u32,
+    pub picker: Option<Picker>,
+    pub prompt: Option<Composer>,
+    pub search: Option<String>,
+    pub search_hit: usize,
+    pub follow: bool,
+    pub offset: u16,
+    /// The thread the Desk is on.
+    pub cursor: usize,
+    /// The tile the Catwalk highlights, an index into the tiles on screen.
+    pub tile: usize,
+    /// The thread Micromanage watches.
+    pub watch: usize,
+    pub frozen: Option<Instant>,
+    pub full_diff: bool,
+    pub watch_offset: u16,
+    pub themes: (String, String),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Pick {
+    Agent,
+    Model,
+    Shift,
+}
+
+pub struct Picker {
+    pub kind: Pick,
+    pub buffer: Composer,
+    pub selected: usize,
+    pub items: Vec<(String, String)>,
+}
+
+impl Picker {
+    pub fn title(&self) -> &'static str {
+        match self.kind {
+            Pick::Agent => "who to talk to",
+            Pick::Model => "model",
+            Pick::Shift => "shifts",
+        }
+    }
+}
+
+/// What the model asks the runtime to do. The model does nothing itself.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Effect {
+    Send { agent: AgentId, text: String },
+    Stop(AgentId),
+    StopAll,
+    Undo(usize),
+    Quit,
+    Answer { id: String, approved: bool },
+    SaveDraft,
+    OpenCheatsheet,
+    Yank(String),
+    OpenShift(String),
+    NewShift,
+    ReloadTheme,
+    SetPrivate(bool),
+}
+
+/// What the last draw saw. Scrolling keys read it to leave follow mode cleanly.
+#[derive(Clone, Debug, Default)]
+pub struct Viewport {
+    pub offset: u16,
+    pub height: u16,
+    pub total: u16,
+    /// Where each transcript block starts, in wrapped lines.
+    pub block_lines: Vec<(usize, u16)>,
+    /// The wrapped lines that hold the search.
+    pub search_lines: Vec<u16>,
+    pub tiles: Vec<usize>,
+    pub tile_cols: usize,
+    pub watch_height: u16,
+}
+
+pub struct Model {
+    pub boss: Boss,
+    pub live: Live,
+    pub vp: Viewport,
+}
+
+impl Model {
+    pub fn new(keymap: Keymap, live: Live, _now: Instant, desk_theme: &str, watch_theme: &str) -> Model {
+        let boss = Boss {
+            mode: Mode::Normal,
+            view: View::Desk,
+            trail: Vec::new(),
+            focus: Focus::Composer,
+            composer: Composer::default(),
+            command: Composer::default(),
+            command_history: Vec::new(),
+            history_at: 0,
+            keymap,
+            pending: Vec::new(),
+            pending_since: None,
+            hints: Vec::new(),
+            floor_open: true,
+            floor_cursor: 0,
+            tray_open: false,
+            tray_cursor: 0,
+            sheet_open: false,
+            sheet: Sheet::Hotkeys,
+            sheet_page: 0,
+            reduce_motion: false,
+            turn_cap: 12,
+            picker: None,
+            prompt: None,
+            search: None,
+            search_hit: 0,
+            follow: true,
+            offset: 0,
+            cursor: 0,
+            tile: 0,
+            watch: 0,
+            frozen: None,
+            full_diff: false,
+            watch_offset: 0,
+            themes: (desk_theme.to_string(), watch_theme.to_string()),
+        };
+        Model { boss, live, vp: Viewport::default() }
+    }
+
+    pub fn active(&self) -> Option<&Thread> {
+        self.live.threads.get(self.boss.cursor)
+    }
+
+    /// The live half of a stream event. Nothing here can reach the boss.
+    pub fn reduce(&mut self, event: &Event, now: Instant) {
+        reduce(&mut self.live, event, now);
+    }
+
+    /// The cheatsheet popup, on its first page.
+    pub fn show_cheatsheet(&mut self) {
+        self.open_sheet(Sheet::Hotkeys);
+    }
+
+    /// A paged popup over the transcript, on its first page.
+    pub fn open_sheet(&mut self, sheet: Sheet) {
+        self.boss.sheet_open = true;
+        self.boss.sheet = sheet;
+        self.boss.sheet_page = 0;
+    }
+
+    /// The runtime saved the draft. The next change to it saves again.
+    pub fn draft_saved(&mut self) {
+        self.boss.composer.dirty = false;
+    }
+
+    /// A word from the runtime, where a notice from a key goes.
+    pub fn notice(&mut self, text: impl Into<String>) {
+        self.live.notice = Some((text.into(), Instant::now()));
+    }
+
+    /// A new theme invalidates every wrapped block. They wrap again on the next draw.
+    pub fn rewind_wraps(&mut self) {
+        for thread in &mut self.live.threads {
+            thread.cache.clear();
+        }
+    }
+
+    /// The one way a key changes anything. Returns what the runtime should do.
+    pub fn press(&mut self, input: Input, now: Instant) -> Vec<Effect> {
+        let (boss, live, vp) = (&mut self.boss, &mut self.live, &self.vp);
+        match input {
+            Input::Tick(_) => {
+                if boss.pending_since.is_some_and(|t| now > t + Duration::from_millis(CHORD_MS)) {
+                    boss.pending.clear();
+                    boss.pending_since = None;
+                    boss.hints.clear();
+                }
+                vec![]
+            }
+            Input::Paste(text) => paste(boss, live, text),
+            Input::Key(key) => on_key(boss, live, vp, key, now),
+        }
+    }
+}
+
+fn paste(boss: &mut Boss, _live: &mut Live, text: String) -> Vec<Effect> {
+    if boss.tray_open || boss.sheet_open || boss.frozen.is_some() {
+        return vec![];
+    }
+    match (&mut boss.picker, &mut boss.prompt, boss.mode) {
+        (Some(picker), _, _) => picker.buffer.insert(&text.replace('\n', " ")),
+        (None, Some(prompt), _) => prompt.insert(&text.replace('\n', " ")),
+        (None, None, Mode::Insert) => boss.composer.insert(&text),
+        (None, None, Mode::Command) => boss.command.insert(&text.replace('\n', " ")),
+        // A paste into NORMAL is the boss starting to write. It is his own act, not an event.
+        (None, None, Mode::Normal) => {
+            boss.mode = Mode::Insert;
+            boss.focus = Focus::Composer;
+            boss.composer.insert(&text);
+        }
+    }
+    vec![Effect::SaveDraft]
+}
+
+fn on_key(boss: &mut Boss, live: &mut Live, vp: &Viewport, key: Key, _now: Instant) -> Vec<Effect> {
+    if boss.sheet_open {
+        match key {
+            Key::Char(' ') | Key::Char('j') | Key::Down | Key::PgDn | Key::Enter | Key::Tab => boss.sheet_page += 1,
+            Key::Char('k') | Key::Up | Key::PgUp => boss.sheet_page = boss.sheet_page.saturating_sub(1),
+            _ => boss.sheet_open = false,
+        }
+        return vec![];
+    }
+    if boss.tray_open {
+        return tray(boss, live, key);
+    }
+    if boss.picker.is_some() {
+        return pick(boss, live, key);
+    }
+    if boss.prompt.is_some() {
+        match key {
+            Key::Esc => boss.prompt = None,
+            Key::Enter => {
+                let text = boss.prompt.as_ref().map(|p| p.text.trim().to_string()).unwrap_or_default();
+                boss.prompt = None;
+                if text.is_empty() {
+                    boss.search = None;
+                } else {
+                    boss.search = Some(text);
+                    boss.search_hit = 0;
+                    jump_to_hit(boss, vp);
+                }
+            }
+            _ => {
+                if let Some(prompt) = boss.prompt.as_mut() {
+                    edit(prompt, key);
+                }
+                return vec![];
+            }
+        }
+        return vec![];
+    }
+    match boss.mode {
+        Mode::Command => command_mode(boss, live, key),
+        Mode::Insert => insert_mode(boss, live, key),
+        Mode::Normal => normal(boss, live, vp, key, _now),
+    }
+}
+
+/// The composer keys that are not text. Shared by the command line and prompts.
+fn edit(buffer: &mut Composer, key: Key) {
+    match key {
+        Key::Char(c) => buffer.insert_char(c),
+        Key::Backspace => buffer.backspace(),
+        Key::Delete => buffer.delete(),
+        Key::Ctrl('w') => buffer.delete_word(),
+        Key::Ctrl('z') => buffer.undo(),
+        Key::Ctrl('y') => buffer.redo(),
+        Key::Left => buffer.left(),
+        Key::Right => buffer.right(),
+        Key::Up => buffer.vertical(false),
+        Key::Down => buffer.vertical(true),
+        Key::Home => buffer.line_start(),
+        Key::End => buffer.line_end(),
+        _ => {}
+    }
+}
+
+fn insert_mode(boss: &mut Boss, live: &mut Live, key: Key) -> Vec<Effect> {
+    let was_dirty = boss.composer.dirty;
+    match boss.keymap.match_chord(Section::Insert, &[key]) {
+        Match::Hit(chord) => {
+            return act(boss, live, None, chord.action, Instant::now());
+        }
+        // Every printable key is text.
+        Match::Miss => {
+            if let Key::Char(c) = key {
+                boss.composer.insert_char(c);
+            }
+        }
+        Match::Pending(_) => {}
+    };
+    draft_effect(was_dirty, boss)
+}
+
+fn command_mode(boss: &mut Boss, live: &mut Live, key: Key) -> Vec<Effect> {
+    match key {
+        Key::Esc => {
+            boss.mode = Mode::Normal;
+            boss.command = Composer::default();
+        }
+        Key::Enter => {
+            let line = boss.command.text.trim().to_string();
+            boss.command = Composer::default();
+            boss.mode = Mode::Normal;
+            if !line.is_empty() {
+                boss.command_history.push(line.clone());
+                boss.history_at = boss.command_history.len();
+                return run_command(boss, live, &line);
+            }
+        }
+        Key::Up => {
+            if boss.history_at > 0 {
+                boss.history_at -= 1;
+                boss.command.set(&boss.command_history[boss.history_at]);
+            }
+        }
+        Key::Down => {
+            if boss.history_at < boss.command_history.len() {
+                boss.history_at += 1;
+                let text = boss.command_history.get(boss.history_at).cloned().unwrap_or_default();
+                boss.command.set(&text);
+            }
+        }
+        Key::Tab => {
+            let typed = boss.command.text.trim_start_matches(':').to_string();
+            let names: Vec<&str> = COMMANDS.iter().map(|c| c.0).filter(|n| n.starts_with(&typed)).collect();
+            if let [one] = names[..] {
+                boss.command.set(&format!(":{one} "));
+            }
+        }
+        _ => edit(&mut boss.command, key),
+    }
+    let _ = live;
+    vec![]
+}
+
+pub(crate) const COMMANDS: &[(&str, &str)] = &[
+    ("q", "quit, even if someone is working"),
+    ("agent", "who to talk to. :agent kim"),
+    ("model", "model for this thread. :model glm-5.4"),
+    ("effort", "effort for this thread. :effort high"),
+    ("persona", "persona weight, 0.0 to 1.0"),
+    ("catwalk", "every agent live"),
+    ("desk", "back to the desk"),
+    ("floor", "show or hide the shop floor"),
+    ("tray", "sign-offs waiting"),
+    ("keys", "the hotkey cheatsheet"),
+    ("undo", "put back the last file change. :undo 2"),
+    ("stop", "stop this agent, or everyone with :stop all"),
+    ("new", "a fresh shift"),
+    ("shifts", "open an earlier shift"),
+    ("private", "open or close the private bookshelf books"),
+    ("theme", "watch theme. :theme dracula"),
+    ("help", "every command"),
+];
+
+fn run_command(boss: &mut Boss, live: &mut Live, line: &str) -> Vec<Effect> {
+    let line = line.trim_start_matches(':');
+    let (name, arg) = line.split_once(' ').map(|(n, a)| (n, a.trim())).unwrap_or((line, ""));
+    let Some(entry) = COMMANDS.iter().find(|c| c.0 == name) else {
+        notice(live, format!("no command {name:?}. :help lists them"));
+        return vec![];
+    };
+    let missing = |live: &mut Live| notice(live, format!(":{} needs a value. {}", entry.0, entry.1));
+    match name {
+        "q" => return vec![Effect::Quit],
+        "agent" => {
+            if arg.is_empty() {
+                return open_picker(boss, live, Pick::Agent);
+            }
+            return pick_agent(boss, live, arg);
+        }
+        "model" => {
+            if arg.is_empty() {
+                return open_picker(boss, live, Pick::Model);
+            }
+            if live.info.models.iter().any(|(id, _)| id == arg) {
+                thread_at(boss, live).model = arg.to_string();
+            } else {
+                return missing(live);
+            }
+        }
+        "effort" => {
+            if live.info.models.iter().any(|(id, efforts)| id == arg || efforts.iter().any(|e| e == arg)) {
+                thread_at(boss, live).effort = arg.to_string();
+            } else {
+                return missing(live);
+            }
+        }
+        "persona" => match arg.parse::<f64>() {
+            Ok(weight) if (0.0..=1.0).contains(&weight) => thread_at(boss, live).persona = weight,
+            _ => return missing(live),
+        },
+        "catwalk" => boss.view = View::Catwalk,
+        "desk" => boss.view = View::Desk,
+        "floor" => boss.floor_open = !boss.floor_open,
+        "tray" => boss.tray_open = true,
+        "keys" => return vec![Effect::OpenCheatsheet],
+        "undo" => return vec![Effect::Undo(arg.parse().unwrap_or(1))],
+        "stop" => {
+            if arg == "all" {
+                return vec![Effect::StopAll];
+            }
+            let agent = thread_at(boss, live).agent.clone();
+            return vec![Effect::Stop(agent)];
+        }
+        "new" => return vec![Effect::NewShift],
+        "shifts" => return open_picker(boss, live, Pick::Shift),
+        "private" => {
+            live.private = !live.private;
+            return vec![Effect::SetPrivate(live.private)];
+        }
+        "theme" => {
+            if arg.is_empty() {
+                return missing(live);
+            }
+            boss.themes.1 = arg.to_string();
+            return vec![Effect::ReloadTheme];
+        }
+        // Every command is too many for a notice. They page like the hotkeys do.
+        "help" => {
+            boss.sheet_open = true;
+            boss.sheet = Sheet::Commands;
+            boss.sheet_page = 0;
+        }
+        _ => {}
+    }
+    vec![]
+}
+
+/// Every command and what it does, for the paged popup.
+pub(crate) fn commands_text() -> String {
+    let mut out = String::from("Commands\n");
+    for (name, desc) in COMMANDS {
+        out.push_str(&format!("\n  :{name}\n    {desc}"));
+    }
+    out.push_str("\n\nEsc clears what is on screen. A command with no value says what it needs.\n");
+    out
+}
+
+/// The thread the Desk is on. The first stands in if the cursor is past the end.
+fn thread_at<'a>(boss: &mut Boss, live: &'a mut Live) -> &'a mut Thread {
+    if live.threads.is_empty() {
+        live.threads.push(Thread::new(AgentId::from("c-001"), "C-001", "", "high", Instant::now()));
+    }
+    if boss.cursor >= live.threads.len() {
+        boss.cursor = 0;
+    }
+    &mut live.threads[boss.cursor]
+}
+
+fn notice(live: &mut Live, text: impl Into<String>) -> Vec<Effect> {
+    live.notice = Some((text.into(), Instant::now()));
+    vec![]
+}
+
+fn open_picker(boss: &mut Boss, live: &Live, kind: Pick) -> Vec<Effect> {
+    let items = match kind {
+        Pick::Agent => live.info.staff.iter().map(|(id, name, title)| (id.clone(), format!("{name}  {title}"))).collect(),
+        Pick::Model => live.info.models.iter().map(|(id, efforts)| (id.clone(), efforts.join("/"))).collect(),
+        Pick::Shift => live.info.shifts.iter().map(|(id, title)| (id.clone(), title.clone())).collect(),
+    };
+    boss.picker = Some(Picker { kind, buffer: Composer::default(), selected: 0, items });
+    vec![]
+}
+
+fn pick(boss: &mut Boss, live: &mut Live, key: Key) -> Vec<Effect> {
+    let (kind, matches) = {
+        let picker = boss.picker.as_ref().expect("checked by the caller");
+        (picker.kind, fuzzy(&picker.buffer.text, &picker.items))
+    };
+    match key {
+        Key::Esc => boss.picker = None,
+        Key::Enter => {
+            let chosen = matches.get(picker_cursor(boss)).and_then(|i| boss.picker.as_ref().and_then(|p| p.items.get(*i)).cloned());
+            boss.picker = None;
+            if let Some((id, _)) = chosen {
+                return match kind {
+                    Pick::Agent => pick_agent(boss, live, &id),
+                    Pick::Model => {
+                        thread_at(boss, live).model = id;
+                        vec![]
+                    }
+                    Pick::Shift => vec![Effect::OpenShift(id)],
+                };
+            }
+        }
+        Key::Up => shift_cursor(boss, true, &matches),
+        Key::Down => shift_cursor(boss, false, &matches),
+        _ => {
+            if let Some(picker) = boss.picker.as_mut() {
+                edit(&mut picker.buffer, key);
+            }
+        }
+    }
+    vec![]
+}
+
+fn picker_cursor(boss: &Boss) -> usize {
+    boss.picker.as_ref().map(|p| p.selected).unwrap_or(0)
+}
+
+fn shift_cursor(boss: &mut Boss, up: bool, matches: &[usize]) {
+    if let Some(picker) = boss.picker.as_mut() {
+        picker.selected = match (up, picker.selected, matches.len()) {
+            (true, 0, _) => 0,
+            (true, selected, _) => selected - 1,
+            (false, selected, len) => (selected + 1).min(len.saturating_sub(1)),
+        };
+    }
+}
+
+/// Start talking to a staff member. The thread is created the first time.
+fn pick_agent(boss: &mut Boss, live: &mut Live, id: &str) -> Vec<Effect> {
+    let Some((_, name, _)) = live.info.staff.iter().find(|(staff_id, _, _)| staff_id == id).cloned() else {
+        return notice(live, format!("no profile named {id:?}"));
+    };
+    if let Some(index) = live.threads.iter().position(|t| t.agent.0 == id) {
+        boss.cursor = index;
+    } else {
+        let (model, effort) = live
+            .info
+            .models
+            .first()
+            .map(|(id, efforts)| (id.clone(), sweatshop_core::catalog::starting_effort(efforts)))
+            .unwrap_or_default();
+        live.threads.push(Thread::new(AgentId(id.to_string()), &name, &model, &effort, Instant::now()));
+        boss.cursor = live.threads.len() - 1;
+    }
+    boss.follow = true;
+    boss.view = View::Desk;
+    vec![]
+}
+
+fn tray(boss: &mut Boss, live: &mut Live, key: Key) -> Vec<Effect> {
+    boss.pending.push(key);
+    let matched = boss.keymap.match_chord(Section::Tray, &boss.pending);
+    boss.pending.clear();
+    let Match::Hit(chord) = matched else { return vec![] };
+    let count = live.tray.len();
+    match chord.action {
+        Action::Down | Action::Up => {
+            boss.tray_cursor = match chord.action {
+                Action::Down => (boss.tray_cursor + 1).min(count.saturating_sub(1)),
+                _ => boss.tray_cursor.saturating_sub(1),
+            };
+        }
+        Action::Approve | Action::Deny => {
+            if let Some(item) = live.tray.get(boss.tray_cursor).cloned() {
+                live.tray.remove(boss.tray_cursor);
+                boss.tray_cursor = boss.tray_cursor.min(count.saturating_sub(2));
+                if live.tray.is_empty() {
+                    boss.tray_open = false;
+                }
+                return vec![Effect::Answer { id: item.id, approved: chord.action == Action::Approve }];
+            }
+        }
+        Action::ApproveAll => {
+            let answers = live.tray.drain(..).map(|item| Effect::Answer { id: item.id, approved: true }).collect();
+            boss.tray_open = false;
+            return answers;
+        }
+        Action::Close => boss.tray_open = false,
+        _ => {}
+    }
+    vec![]
+}
+
+fn normal(boss: &mut Boss, live: &mut Live, vp: &Viewport, key: Key, now: Instant) -> Vec<Effect> {
+    let section = match boss.view {
+        View::Desk => Section::Normal,
+        View::Catwalk => Section::Catwalk,
+        View::Micromanage => Section::Micromanage,
+    };
+    boss.pending.push(key);
+    match boss.keymap.match_chord(section, &boss.pending) {
+        Match::Hit(chord) => {
+            clear_chord(boss);
+            act(boss, live, Some(vp), chord.action, now)
+        }
+        Match::Pending(hints) => {
+            boss.pending_since = Some(now);
+            boss.hints = hints;
+            vec![]
+        }
+        Match::Miss => {
+            if boss.pending.len() > 1 {
+                // The earlier keys were a dead end. This key is judged on its own.
+                clear_chord(boss);
+                return normal(boss, live, vp, key, now);
+            }
+            clear_chord(boss);
+            vec![]
+        }
+    }
+}
+
+fn clear_chord(boss: &mut Boss) {
+    boss.pending.clear();
+    boss.pending_since = None;
+    boss.hints.clear();
+}
+
+/// Subsequence match, contiguous letters score higher. Deterministic.
+/// The order is the order the picker draws.
+pub(crate) fn fuzzy(query: &str, items: &[(String, String)]) -> Vec<usize> {
+    let query = query.trim().to_lowercase();
+    if query.is_empty() {
+        return (0..items.len()).collect();
+    }
+    let mut scored: Vec<(i32, usize)> = items
+        .iter()
+        .enumerate()
+        .filter_map(|(i, (id, label))| Some((matched_positions(&query, &format!("{id} {label}").to_lowercase())?.0, i)))
+        .collect();
+    scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    scored.into_iter().map(|(_, i)| i).collect()
+}
+
+/// Where the letters of a query land in a haystack, lowercased by the caller.
+/// None when they do not. The score counts contiguous letters higher. The
+/// positions are byte offsets, so a picker can light up what matched.
+pub(crate) fn matched_positions(query: &str, hay: &str) -> Option<(i32, Vec<usize>)> {
+    let mut last: Option<usize> = None;
+    let mut score = 0;
+    let mut cursor = 0;
+    let mut found = Vec::new();
+    for c in query.chars() {
+        let at = hay[cursor..].find(c).map(|p| cursor + p)?;
+        score += if last == Some(at.saturating_sub(1)) { 3 } else { 1 };
+        last = Some(at);
+        cursor = at + c.len_utf8();
+        found.push(at);
+    }
+    Some((score, found))
+}
+
+fn jump_to_hit(boss: &mut Boss, vp: &Viewport) {
+    if let Some(line) = vp.search_lines.get(boss.search_hit).copied() {
+        boss.follow = false;
+        boss.offset = line.saturating_sub(vp.height / 2);
+    } else {
+        boss.follow = true;
+    }
+}
+
+fn act(boss: &mut Boss, live: &mut Live, vp: Option<&Viewport>, action: Action, now: Instant) -> Vec<Effect> {
+    // The composer's keys touch nothing else.
+    if matches!(
+        action,
+        Action::ToNormal
+            | Action::Insert
+            | Action::Append
+            | Action::OpenLine
+            | Action::Newline
+            | Action::Indent
+            | Action::Backspace
+            | Action::Delete
+            | Action::DeleteWord
+            | Action::DraftUndo
+            | Action::DraftRedo
+            | Action::LineStart
+            | Action::LineEnd
+    ) {
+        return desk_compose(boss, action);
+    }
+    // Enter sends from INSERT only when the keymap says so.
+    if action == Action::Send && boss.mode == Mode::Insert {
+        return desk(boss, live, vp.cloned().unwrap_or_default(), action);
+    }
+    // In INSERT, Left Right Up Down belong to the cursor.
+    if boss.mode == Mode::Insert {
+        return desk_compose(boss, action);
+    }
+    if boss.view == View::Desk {
+        return desk(boss, live, vp.cloned().unwrap_or_default(), action);
+    }
+    watch(boss, live, vp.cloned().unwrap_or_default(), action, now)
+}
+
+/// Keys on the Desk.
+fn desk(boss: &mut Boss, live: &mut Live, vp: Viewport, action: Action) -> Vec<Effect> {
+    match action {
+        Action::Left | Action::Right => {
+            let count = live.threads.len().max(1);
+            boss.cursor = match action {
+                Action::Right => (boss.cursor + 1) % count,
+                _ => (boss.cursor + count - 1) % count,
+            };
+            boss.follow = true;
+            vec![]
+        }
+        Action::Up if boss.focus == Focus::Floor => {
+            boss.floor_cursor = boss.floor_cursor.saturating_sub(1);
+            vec![]
+        }
+        Action::Down if boss.focus == Focus::Floor => {
+            boss.floor_cursor = (boss.floor_cursor + 1).min(live.floor().len().saturating_sub(1));
+            vec![]
+        }
+        // On the floor the row under the cursor is the agent.
+        Action::Send if boss.focus == Focus::Floor => {
+            if let Some(index) = live.floor_rows().get(boss.floor_cursor).copied() {
+                boss.cursor = index;
+            }
+            boss.focus = Focus::Composer;
+            boss.follow = true;
+            vec![]
+        }
+        Action::Send => {
+            let (busy, name) = (thread_at(boss, live).is_busy(), thread_at(boss, live).name.clone());
+            if busy {
+                return notice(live, format!("{name} is still working. One message at a time."));
+            }
+            let text = boss.composer.take();
+            if text.trim().is_empty() {
+                return notice(live, "nothing to send. Type it first.");
+            }
+            boss.follow = true;
+            let agent = thread_at(boss, live).agent.clone();
+            vec![Effect::Send { agent, text }, Effect::SaveDraft]
+        }
+        Action::StopAgent if boss.focus == Focus::Floor => match live.floor_rows().get(boss.floor_cursor).and_then(|i| live.threads.get(*i)).filter(|t| t.is_busy()) {
+            Some(thread) => vec![Effect::Stop(thread.agent.clone())],
+            None => notice(live, "nobody there is running"),
+        },
+        Action::StopAgent => match live.threads.get(boss.cursor).filter(|t| t.is_busy()) {
+            Some(thread) => vec![Effect::Stop(thread.agent.clone())],
+            None => notice(live, "nobody there is running"),
+        },
+        Action::Quit => {
+            if live.anyone_busy() {
+                notice(live, "someone is still working. x stops them, or :q quits anyway")
+            } else {
+                vec![Effect::Quit]
+            }
+        }
+        Action::YankMessage => {
+            let text = live.threads.get(boss.cursor).and_then(|t| t.blocks.iter().rev().find_map(|b| match b {
+                Block::Assistant { text, .. } => Some(text.clone()),
+                _ => None,
+            }));
+            match text {
+                Some(text) => vec![Effect::Yank(text)],
+                None => notice(live, "nothing to yank yet"),
+            }
+        }
+        _ => shared(boss, live, &vp, action),
+    }
+}
+
+/// Keys on the Catwalk and in Micromanage.
+fn watch(boss: &mut Boss, live: &mut Live, vp: Viewport, action: Action, now: Instant) -> Vec<Effect> {
+    match action {
+        Action::Left | Action::Right | Action::Up | Action::Down if boss.view == View::Catwalk => {
+            let cols = vp.tile_cols.max(1);
+            let rows = vp.tiles.len().div_ceil(cols).max(1);
+            let (col, row) = (boss.tile % cols, boss.tile / cols);
+            let (col, row) = match action {
+                Action::Left => (col.saturating_sub(1), row),
+                Action::Right => ((col + 1).min(cols - 1), row),
+                Action::Up => (col, row.saturating_sub(1)),
+                _ => (col, (row + 1).min(rows - 1)),
+            };
+            boss.tile = (row * cols + col).min(vp.tiles.len().saturating_sub(1));
+            vec![]
+        }
+        Action::Up | Action::Down | Action::HalfUp | Action::HalfDown | Action::Top | Action::Bottom => {
+            let step = |boss: &mut Boss, up: bool, amount: u16| {
+                boss.watch_offset = if up { boss.watch_offset.saturating_sub(amount) } else { boss.watch_offset.saturating_add(amount) }
+            };
+            match action {
+                Action::Up => step(boss, true, 1),
+                Action::Down => step(boss, false, 1),
+                Action::HalfUp => step(boss, true, vp.watch_height / 2),
+                Action::HalfDown => step(boss, false, vp.watch_height / 2),
+                Action::Top => boss.watch_offset = 0,
+                _ => boss.watch_offset = u16::MAX,
+            }
+            boss.frozen = None;
+            vec![]
+        }
+        Action::OpenAgent => {
+            if let Some(index) = vp.tiles.get(boss.tile).copied() {
+                open_watch(boss, index);
+            }
+            vec![]
+        }
+        Action::PrevAgent | Action::NextAgent => {
+            let watchable: Vec<usize> = (0..live.threads.len()).filter(|i| live.threads[*i].has_work).collect();
+            if let Some(at) = watchable.iter().position(|i| *i == boss.watch) {
+                let count = watchable.len();
+                let next = match action {
+                    Action::NextAgent => (at + 1) % count,
+                    _ => (at + count - 1) % count,
+                };
+                open_watch(boss, watchable[next]);
+            }
+            vec![]
+        }
+        Action::ToggleFullDiff => {
+            boss.full_diff = !boss.full_diff;
+            vec![]
+        }
+        Action::TypeToAgent => {
+            boss.cursor = boss.watch.min(live.threads.len().saturating_sub(1));
+            boss.view = View::Desk;
+            boss.trail.clear();
+            boss.follow = true;
+            boss.focus = Focus::Composer;
+            boss.mode = Mode::Insert;
+            vec![Effect::SaveDraft]
+        }
+        Action::Freeze => {
+            boss.frozen = Some(now);
+            vec![]
+        }
+        Action::Back => {
+            boss.view = boss.trail.pop().unwrap_or(View::Desk);
+            if boss.view == View::Desk {
+                boss.focus = Focus::Composer;
+                boss.follow = true;
+            }
+            vec![]
+        }
+        Action::StopAgent => match live.threads.get(boss.watch).filter(|t| t.is_busy()) {
+            Some(thread) => vec![Effect::Stop(thread.agent.clone())],
+            None => notice(live, "nobody there is running"),
+        },
+        _ => shared(boss, live, &vp, action),
+    }
+}
+
+/// Keys that mean the same in every view.
+fn shared(boss: &mut Boss, live: &mut Live, vp: &Viewport, action: Action) -> Vec<Effect> {
+    match action {
+        Action::Up | Action::Down | Action::HalfUp | Action::HalfDown | Action::Top | Action::Bottom => {
+            match action {
+                Action::Up => scroll(boss, vp, true, 1),
+                Action::Down => scroll(boss, vp, false, 1),
+                Action::HalfUp => scroll(boss, vp, true, vp.height / 2),
+                Action::HalfDown => scroll(boss, vp, false, vp.height / 2),
+                Action::Top => {
+                    boss.follow = false;
+                    boss.offset = 0;
+                }
+                _ => boss.follow = true,
+            }
+            vec![]
+        }
+        Action::JumpPrev | Action::JumpNext => {
+            let top = if boss.follow { vp.total.saturating_sub(vp.height) } else { boss.offset };
+            let mut found = None;
+            for (_index, start) in &vp.block_lines {
+                match action {
+                    // The last block that starts above the top line.
+                    Action::JumpPrev => {
+                        if *start < top {
+                            found = Some(*start);
+                        }
+                    }
+                    // The first block that starts below it.
+                    _ => {
+                        if *start > top {
+                            found = Some(*start);
+                            break;
+                        }
+                    }
+                }
+            }
+            if let Some(start) = found {
+                boss.follow = false;
+                boss.offset = start;
+            }
+            vec![]
+        }
+        Action::FocusLeft | Action::FocusRight | Action::FocusUp | Action::FocusDown => {
+            boss.focus = match (action, boss.focus) {
+                (Action::FocusRight, _) => Focus::Floor,
+                (Action::FocusDown, _) => Focus::Composer,
+                _ => Focus::Transcript,
+            };
+            if boss.focus == Focus::Floor {
+                boss.floor_cursor = 0;
+            }
+            vec![]
+        }
+        Action::Left | Action::Right if boss.focus == Focus::Floor => {
+            // On the floor, h and l do nothing. j and k walk the rows.
+            vec![]
+        }
+        Action::Undo => vec![Effect::Undo(1)],
+        Action::Catwalk => {
+            boss.view = View::Catwalk;
+            boss.trail.clear();
+            vec![]
+        }
+        Action::ToggleFloor => {
+            boss.floor_open = !boss.floor_open;
+            if !boss.floor_open {
+                boss.focus = Focus::Transcript;
+            }
+            vec![]
+        }
+        Action::StopSwarm => {
+            if live.anyone_busy() {
+                vec![Effect::StopAll]
+            } else {
+                notice(live, "nobody is running")
+            }
+        }
+        Action::Live => {
+            boss.frozen = None;
+            boss.watch_offset = 0;
+            boss.follow = true;
+            vec![]
+        }
+        Action::PauseAgent | Action::ResumeAgent => notice(live, "pause and resume arrive with the swarm"),
+        Action::WorkOrder => notice(live, "no work order in this shift yet"),
+        Action::Search => {
+            boss.prompt = Some(Composer::default());
+            vec![]
+        }
+        Action::SearchNext | Action::SearchPrev => {
+            if let Some(query) = boss.search.clone() {
+                let count = vp.search_lines.len();
+                if count == 0 {
+                    notice(live, format!("nothing else matches {query:?}"));
+                } else {
+                    boss.search_hit = match action {
+                        Action::SearchNext => (boss.search_hit + 1) % count,
+                        _ => (boss.search_hit + count - 1) % count,
+                    };
+                    jump_to_hit(boss, vp);
+                }
+            }
+            vec![]
+        }
+        Action::Command => {
+            boss.mode = Mode::Command;
+            boss.command = Composer::default();
+            boss.history_at = boss.command_history.len();
+            vec![]
+        }
+        Action::PickAgent => open_picker(boss, live, Pick::Agent),
+        Action::PickModel => open_picker(boss, live, Pick::Model),
+        Action::PickShift => open_picker(boss, live, Pick::Shift),
+        Action::Tray => {
+            boss.tray_open = true;
+            boss.tray_cursor = 0;
+            vec![]
+        }
+        Action::Cheatsheet => vec![Effect::OpenCheatsheet],
+        Action::Clear => {
+            boss.search = None;
+            live.notice = None;
+            vec![]
+        }
+        Action::Close => {
+            boss.tray_open = false;
+            boss.sheet_open = false;
+            vec![]
+        }
+        _ => vec![],
+    }
+}
+
+fn scroll(boss: &mut Boss, vp: &Viewport, up: bool, amount: u16) {
+    let top = if boss.follow { vp.total.saturating_sub(vp.height) } else { boss.offset };
+    if up {
+        boss.follow = false;
+        boss.offset = top.saturating_sub(amount);
+    } else {
+        boss.offset = top.saturating_add(amount).min(vp.total.saturating_sub(vp.height));
+        boss.follow = boss.offset >= vp.total.saturating_sub(vp.height);
+    }
+}
+
+fn open_watch(boss: &mut Boss, index: usize) {
+    boss.trail.push(boss.view);
+    boss.watch = index;
+    boss.view = View::Micromanage;
+    boss.watch_offset = 0;
+    boss.frozen = None;
+}
+
+/// The composer's own keys. Only these run in INSERT.
+/// The draft saves on every change. An action that changed nothing saves nothing.
+fn draft_effect(was_dirty: bool, boss: &Boss) -> Vec<Effect> {
+    if boss.composer.dirty && !was_dirty { vec![Effect::SaveDraft] } else { vec![] }
+}
+
+fn desk_compose(boss: &mut Boss, action: Action) -> Vec<Effect> {
+    let was_dirty = boss.composer.dirty;
+    match action {
+        Action::ToNormal => {
+            boss.mode = Mode::Normal;
+            boss.focus = Focus::Composer;
+            boss.pending.clear();
+            boss.hints.clear();
+        }
+        Action::Insert => {
+            boss.mode = Mode::Insert;
+            boss.focus = Focus::Composer;
+        }
+        Action::Append => {
+            boss.mode = Mode::Insert;
+            boss.focus = Focus::Composer;
+            boss.composer.cursor = boss.composer.text.len();
+        }
+        Action::OpenLine => {
+            boss.mode = Mode::Insert;
+            boss.focus = Focus::Composer;
+            boss.composer.newline();
+        }
+        Action::Newline => boss.composer.newline(),
+        Action::Indent => boss.composer.indent(),
+        Action::Backspace => boss.composer.backspace(),
+        Action::Delete => boss.composer.delete(),
+        Action::DeleteWord => boss.composer.delete_word(),
+        Action::DraftUndo => boss.composer.undo(),
+        Action::DraftRedo => boss.composer.redo(),
+        Action::LineStart => boss.composer.line_start(),
+        Action::LineEnd => boss.composer.line_end(),
+        Action::Left => boss.composer.left(),
+        Action::Right => boss.composer.right(),
+        Action::Up => boss.composer.vertical(false),
+        Action::Down => boss.composer.vertical(true),
+        _ => {}
+    }
+    draft_effect(was_dirty, boss)
+}
+
+#[cfg(test)]
+#[path = "model_tests.rs"]
+mod tests;

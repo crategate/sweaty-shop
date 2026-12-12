@@ -1,0 +1,44 @@
+# Sweaty Shop defaults. Override anything here in ~/.config/sweatshop/shop.toml.
+
+[shop]
+bookshelf = ""                 # empty = ~/dev/bookshelf
+autonomy = "delegate"          # micromanage | delegate | autopilot
+auto_approve_credits = 0.0     # work orders under this run without approval. 0 = always ask
+max_parallel = 4               # contractors running at once
+failover = true                # move work to the other subscription when a window empties
+reduce_motion = false          # every fade becomes a plain step
+
+[agent]
+max_turns = 12                 # per unit run
+overrun_ratio = 1.5            # flag when credits pass estimate times this
+max_output_tokens = 8192       # per model call. Caps long thinking
+stall_secs = 45                # no heartbeat for this long means stalled
+
+[shell]
+program = ""                   # empty = $SHELL
+login = false
+timeout_secs = 120
+max_timeout_secs = 600
+
+[web]
+timeout_secs = 20
+user_agent = "sweatshop/0.1.0"
+proxies = []
+brave_key_env = "BRAVE_SEARCH_API_KEY"
+
+[jev]
+enabled = true
+url = "https://api.typesafe.ai/v1/systemone"
+model = "jev-latest"
+key_env = "TYPESAFE_API_KEY"
+timeout_ms = 2000
+
+[theme]
+desk = "solarized-light"
+watch = "solarized-dark"
+
+[cheatsheet]
+mode = "window"                # window | popup | off
+
+[shift]
+autorestore = false

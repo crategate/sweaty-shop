@@ -1,0 +1,80 @@
+# The three gates. Inside an approved work order agents never prompt.
+#   1. before spend.  The Budget Card.
+#   2. one-way doors. The deny lists here. Always asks.
+#   3. outside scope. Any path outside the approved scope or the project.
+#
+# Classification is deterministic. A command is split on shell operators and
+# each segment is judged on its program name and flags.
+
+[deny]
+name = [
+  "sudo", "doas", "su",
+  "mkfs", "mkfs.ext4", "mkfs.vfat", "mkfs.btrfs", "mkfs.fat",
+  "dd", "fdisk", "parted", "wipefs", "shred",
+  "shutdown", "reboot", "poweroff", "halt",
+  "systemctl", "service", "usermod", "useradd", "groupadd", "chown", "chgrp", "chmod",
+  "launchctl", "nmcli", "iptables", "nft", "ufw", "crontab", "sysctl",
+  "security", "keychain",
+]
+# git subcommands that always ask. Matched on the words after "git".
+git = [
+  "push", "reset", "clean", "rebase", "filter-branch", "filter-repo",
+  "branch -D", "branch -d", "checkout -- .", "restore .", "gc", "stash drop",
+  "tag -d", "remote", "update-ref", "replace", "rm --cached",
+]
+git_flags = ["--force", "-f", "--hard", "--delete", "-D", "--prune", "--mirror", "--exec"]
+# program plus subcommand pairs that publish, release, deploy, or move funds
+publish = [
+  ["npm", "publish"], ["pnpm", "publish"], ["yarn", "publish"], ["cargo", "publish"],
+  ["twine", "upload"], ["docker", "push"], ["gh", "release"], ["gh", "pr", "create"],
+  ["solana", "program", "deploy"], ["anchor", "deploy"], ["anchor", "run"],
+  ["solana", "transfer"], ["spl-token", "transfer"], ["spl-token", "mint"],
+  ["solana", "airdrop"], ["solana", "close"],
+]
+# any argument matching one of these is a one-way door risk
+flag_patterns = ["--keypair", "--wallet", "--fee-payer", "mainnet", "--signer", "--from"]
+# substrings anywhere in the command
+contains = ["rm -rf /", "rm -rf ~", "rm -rf /*", "rm -rf .git", "> /dev/sd", "| curl | sh", "| sh"]
+
+[allow]
+# Read-only or everyday reversible. Never prompt. A deny rule wins over this list.
+name = [
+  "ls", "cat", "head", "tail", "wc", "file", "stat", "du", "df", "which", "type", "command",
+  "echo", "printf", "pwd", "whoami", "date", "uname", "printenv", "env",
+  "grep", "rg", "find", "fd", "tree", "diff", "cmp", "sort", "uniq", "cut", "tr",
+  "sed", "awk", "jq", "yq", "basename", "dirname", "realpath", "readlink",
+  "true", "false", "test", "sha256sum", "md5sum", "xxd", "hexdump", "strings",
+  "nproc", "free", "uptime", "swaymsg", "git",
+  "od", "nl", "seq", "sleep", "bc", "sha1sum", "sha512sum", "ldd", "pkg-config", "rustfmt",
+  "mkdir", "touch", "cp", "mv", "ln",
+  "python", "python3", "node", "deno", "bun", "tsc", "go",
+  "cargo", "rustc", "rustup", "gcc", "cc", "clang", "cmake", "ninja",
+  "uv", "pip", "pip3", "npm", "npx", "pnpm", "yarn",
+  "ruff", "mypy", "black", "eslint", "prettier",
+  "curl", "wget", "http", "sqlite3",
+  "tar", "unzip", "zip", "gzip", "gunzip", "xz",
+]
+git = [
+  "status", "log", "diff", "show", "branch", "rev-parse", "shortlog", "blame",
+  "ls-files", "describe", "merge-base", "worktree list", "config --get", "config --list",
+]
+# build and test commands. Reversible, so they run free inside the project.
+build = [
+  ["cargo", "build"], ["cargo", "check"], ["cargo", "test"], ["cargo", "clippy"],
+  ["cargo", "fmt"], ["cargo", "doc"], ["cargo", "bench"],
+  ["npm", "test"], ["npm", "run"], ["pnpm", "test"], ["pnpm", "run"], ["pnpm", "typecheck"],
+  ["yarn", "test"], ["yarn", "run"], ["npx", "tsc"], ["make"], ["just"], ["pytest"],
+  ["python", "-m", "pytest"], ["git", "add"], ["git", "commit"], ["git", "stash"],
+  ["git", "checkout"], ["git", "switch"], ["git", "worktree"], ["git", "merge"],
+  ["git", "apply"], ["git", "fetch"], ["git", "pull"],
+]
+# flags that turn a read-only program into a mutating one, or a fetch into a send
+
+[allow.risky_flags]
+sed = ["-i"]
+find = ["-delete", "-exec", "-ok", "-fprint", "-fls"]
+curl = ["-d", "--data", "--data-binary", "--data-urlencode", "--data-raw", "-F", "--form", "-X", "-T", "--upload-file"]
+wget = ["--post-data", "--post-file", "--method"]
+
+# Anything not on a list asks. Add a program above to stop asking about it.
+# Deleting is the classic one-way door, so rm and rmdir stay unlisted on purpose.

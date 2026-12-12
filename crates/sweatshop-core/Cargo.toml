@@ -1,0 +1,34 @@
+[package]
+name = "sweatshop-core"
+description = "Headless agent engine for Sweaty Shop. No TUI dependencies."
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+tokio-util = { workspace = true }
+futures = { workspace = true }
+reqwest = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+toml = { workspace = true }
+regex = { workspace = true }
+ignore = { workspace = true }
+similar = { workspace = true }
+globset = { workspace = true }
+libc = { workspace = true }
+htmd = { workspace = true }
+html-escape = { workspace = true }
+sha2 = { workspace = true }
+chrono = { workspace = true }
+dirs = { workspace = true }
+unicode-width = { workspace = true }
+bytes = "1"
+tracing = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }

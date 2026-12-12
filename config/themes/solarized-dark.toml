@@ -1,0 +1,44 @@
+# Solarized Dark. The watching views, Catwalk and Micromanage.
+# Same palette as the light theme, so one palette drives both.
+
+bg = "#002b36"
+text = "#93a1a1"
+dim = "#586e75"
+emphasis = "#eee8d5"
+heading = "#fdf6e3"
+border = "#586e75"
+border_focus = "#eee8d5"
+selection = "#073642"
+boss = "#268bd2"
+staff = "#93a1a1"
+tool = "#6c71c4"
+reasoning = "#4b5c99"
+error = "#dc322f"
+warn = "#cb4b16"
+wait = "#b58900"
+ok = "#859900"
+running = "#2aa198"
+
+mode_normal_fg = "#002b36"
+mode_normal_bg = "#93a1a1"
+mode_insert_fg = "#002b36"
+mode_insert_bg = "#268bd2"
+mode_command_fg = "#002b36"
+mode_command_bg = "#6c71c4"
+
+# change flash. A changed line lightens, a changed character inverts.
+flash_line = "#0e4a5c"
+flash_char = "#b58900"
+flash_char_text = "#002b36"
+flash_remove = "#dc322f"
+flash_line_ms = 600
+flash_char_ms = 400
+
+# syntax
+kw = "#859900"
+str = "#2aa198"
+comment = "#586e75"
+num = "#d33682"
+fn = "#268bd2"
+typ = "#b58900"
+op = "#93a1a1"

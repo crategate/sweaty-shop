@@ -1,0 +1,44 @@
+# Solarized Light. The Desk.
+# Semantic slots. Widget code never holds a color.
+
+bg = "#fdf6e3"
+text = "#657b83"
+dim = "#93a1a1"
+emphasis = "#586e75"
+heading = "#073642"
+border = "#93a1a1"
+border_focus = "#586e75"
+selection = "#eee8d5"
+boss = "#268bd2"
+staff = "#657b83"
+tool = "#6c71c4"
+reasoning = "#93a1a1"
+error = "#dc322f"
+warn = "#cb4b16"
+wait = "#b58900"
+ok = "#859900"
+running = "#2aa198"
+
+mode_normal_fg = "#fdf6e3"
+mode_normal_bg = "#657b83"
+mode_insert_fg = "#fdf6e3"
+mode_insert_bg = "#268bd2"
+mode_command_fg = "#fdf6e3"
+mode_command_bg = "#6c71c4"
+
+# change flash
+flash_line = "#dcd6c1"
+flash_char = "#b58900"
+flash_char_text = "#fdf6e3"
+flash_remove = "#dc322f"
+flash_line_ms = 600
+flash_char_ms = 400
+
+# syntax
+kw = "#859900"
+str = "#2aa198"
+comment = "#93a1a1"
+num = "#d33682"
+fn = "#268bd2"
+typ = "#b58900"
+op = "#657b83"

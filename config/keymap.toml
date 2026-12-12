@@ -1,0 +1,549 @@
+# Keys. Single characters as typed. C- for control. Specials in angle brackets,
+# <Space> <Enter> <Esc> <Tab> <Bs> <Up> <Down> <Left> <Right> <Home> <End> <PgUp> <PgDn>.
+# A chord is a sequence separated by spaces. A pending chord times out after 300ms.
+# Override anything in ~/.config/sweatshop/keymap.toml. A binding with the same
+# keys replaces the default, anything else is added. The cheatsheet is generated
+# from this file.
+
+# In INSERT, Enter is a newline and send is Esc then Enter. Flip it here.
+enter_sends = false
+
+# ---- NORMAL, on the Desk ----
+[[normal]]
+keys = "h"
+action = "Left"
+desc = "left"
+group = "Move"
+
+[[normal]]
+keys = "j"
+action = "Down"
+desc = "down"
+group = "Move"
+
+[[normal]]
+keys = "k"
+action = "Up"
+desc = "up"
+group = "Move"
+
+[[normal]]
+keys = "l"
+action = "Right"
+desc = "right"
+group = "Move"
+
+[[normal]]
+keys = "C-d"
+action = "HalfDown"
+desc = "half page down"
+group = "Move"
+
+[[normal]]
+keys = "C-u"
+action = "HalfUp"
+desc = "half page up"
+group = "Move"
+
+[[normal]]
+keys = "g g"
+action = "Top"
+desc = "top"
+group = "Move"
+
+[[normal]]
+keys = "G"
+action = "Bottom"
+desc = "bottom, back to live"
+group = "Move"
+
+[[normal]]
+keys = "{"
+action = "JumpPrev"
+desc = "previous message"
+group = "Move"
+
+[[normal]]
+keys = "}"
+action = "JumpNext"
+desc = "next message"
+group = "Move"
+
+[[normal]]
+keys = "C-h"
+action = "FocusLeft"
+desc = "focus left"
+group = "Move"
+
+[[normal]]
+keys = "C-l"
+action = "FocusRight"
+desc = "focus right"
+group = "Move"
+
+[[normal]]
+keys = "C-j"
+action = "FocusDown"
+desc = "focus composer"
+group = "Move"
+
+[[normal]]
+keys = "C-k"
+action = "FocusUp"
+desc = "focus transcript"
+group = "Move"
+
+[[normal]]
+keys = "i"
+action = "Insert"
+desc = "insert"
+group = "Compose"
+
+[[normal]]
+keys = "a"
+action = "Append"
+desc = "append"
+group = "Compose"
+
+[[normal]]
+keys = "o"
+action = "OpenLine"
+desc = "new line below"
+group = "Compose"
+
+[[normal]]
+keys = "<Enter>"
+action = "Send"
+desc = "send the draft"
+group = "Compose"
+
+[[normal]]
+keys = "u"
+action = "Undo"
+desc = "undo the last agent file change"
+group = "Compose"
+
+[[normal]]
+keys = "<Space> c"
+action = "Catwalk"
+desc = "catwalk, every agent live"
+group = "Watch"
+
+[[normal]]
+keys = "C-t"
+action = "ToggleFloor"
+desc = "toggle the shop floor"
+group = "Watch"
+
+[[normal]]
+keys = "x"
+action = "StopAgent"
+desc = "stop this agent"
+group = "Watch"
+
+[[normal]]
+keys = "<Space> g"
+action = "WorkOrder"
+desc = "work order"
+group = "Watch"
+
+[[normal]]
+keys = "/"
+action = "Search"
+desc = "search"
+group = "Find"
+
+[[normal]]
+keys = "n"
+action = "SearchNext"
+desc = "next match"
+group = "Find"
+
+[[normal]]
+keys = "N"
+action = "SearchPrev"
+desc = "previous match"
+group = "Find"
+
+[[normal]]
+keys = ":"
+action = "Command"
+desc = "command line"
+group = "Find"
+
+[[normal]]
+keys = "<Space> w"
+action = "PickAgent"
+desc = "pick who to talk to"
+group = "Find"
+
+[[normal]]
+keys = "<Space> m"
+action = "PickModel"
+desc = "pick model"
+group = "Find"
+
+[[normal]]
+keys = "<Space> s"
+action = "PickShift"
+desc = "shifts"
+group = "Find"
+
+[[normal]]
+keys = "<Space> a"
+action = "Tray"
+desc = "sign-off tray"
+group = "Find"
+
+[[normal]]
+keys = "<Space> ?"
+action = "Cheatsheet"
+desc = "hotkey cheatsheet"
+group = "Find"
+
+[[normal]]
+keys = "y y"
+action = "YankMessage"
+desc = "yank this message"
+group = "Act"
+
+[[normal]]
+keys = "C-c"
+action = "Quit"
+desc = "quit"
+group = "Act"
+
+[[normal]]
+keys = "q"
+action = "Quit"
+desc = "quit"
+group = "Act"
+
+[[normal]]
+keys = "<Esc>"
+action = "Clear"
+desc = "clear highlight"
+group = "Act"
+
+# ---- INSERT, the composer. Every printable key is text. These are its control keys. ----
+[[insert]]
+keys = "<Esc>"
+action = "ToNormal"
+desc = "leave insert, the draft is kept"
+group = "Compose"
+
+[[insert]]
+keys = "<Enter>"
+action = "Newline"
+desc = "a newline, never sends"
+group = "Compose"
+
+[[insert]]
+keys = "<Tab>"
+action = "Indent"
+desc = "indent"
+group = "Compose"
+
+[[insert]]
+keys = "<Bs>"
+action = "Backspace"
+desc = "delete back"
+group = "Edit"
+
+[[insert]]
+keys = "<Del>"
+action = "Delete"
+desc = "delete forward"
+group = "Edit"
+
+[[insert]]
+keys = "C-w"
+action = "DeleteWord"
+desc = "delete the word back"
+group = "Edit"
+
+[[insert]]
+keys = "C-z"
+action = "DraftUndo"
+desc = "undo a draft edit"
+group = "Edit"
+
+[[insert]]
+keys = "C-y"
+action = "DraftRedo"
+desc = "redo a draft edit"
+group = "Edit"
+
+[[insert]]
+keys = "<Left>"
+action = "Left"
+desc = "cursor left"
+group = "Move"
+
+[[insert]]
+keys = "<Right>"
+action = "Right"
+desc = "cursor right"
+group = "Move"
+
+[[insert]]
+keys = "<Up>"
+action = "Up"
+desc = "cursor up"
+group = "Move"
+
+[[insert]]
+keys = "<Down>"
+action = "Down"
+desc = "cursor down"
+group = "Move"
+
+[[insert]]
+keys = "<Home>"
+action = "LineStart"
+desc = "start of the line"
+group = "Move"
+
+[[insert]]
+keys = "<End>"
+action = "LineEnd"
+desc = "end of the line"
+group = "Move"
+
+# ---- CATWALK ----
+[[catwalk]]
+keys = "h"
+action = "Left"
+desc = "tile left"
+group = "Move"
+
+[[catwalk]]
+keys = "j"
+action = "Down"
+desc = "tile down"
+group = "Move"
+
+[[catwalk]]
+keys = "k"
+action = "Up"
+desc = "tile up"
+group = "Move"
+
+[[catwalk]]
+keys = "l"
+action = "Right"
+desc = "tile right"
+group = "Move"
+
+[[catwalk]]
+keys = "<Enter>"
+action = "OpenAgent"
+desc = "micromanage this agent"
+group = "Watch"
+
+[[catwalk]]
+keys = "x"
+action = "StopAgent"
+desc = "stop this agent"
+group = "Watch"
+
+[[catwalk]]
+keys = "X"
+action = "StopSwarm"
+desc = "stop everyone"
+group = "Watch"
+
+[[catwalk]]
+keys = "<Space>"
+action = "Freeze"
+desc = "freeze the view to read"
+group = "Watch"
+
+[[catwalk]]
+keys = "G"
+action = "Live"
+desc = "back to live"
+group = "Watch"
+
+[[catwalk]]
+keys = "<Esc>"
+action = "Back"
+desc = "back to the desk"
+group = "Move"
+
+[[catwalk]]
+keys = "?"
+action = "Cheatsheet"
+desc = "hotkey cheatsheet"
+group = "Find"
+
+# ---- MICROMANAGE ----
+[[micromanage]]
+keys = "j"
+action = "Down"
+desc = "down"
+group = "Move"
+
+[[micromanage]]
+keys = "k"
+action = "Up"
+desc = "up"
+group = "Move"
+
+[[micromanage]]
+keys = "C-d"
+action = "HalfDown"
+desc = "half page down"
+group = "Move"
+
+[[micromanage]]
+keys = "C-u"
+action = "HalfUp"
+desc = "half page up"
+group = "Move"
+
+[[micromanage]]
+keys = "H"
+action = "PrevAgent"
+desc = "previous agent"
+group = "Move"
+
+[[micromanage]]
+keys = "L"
+action = "NextAgent"
+desc = "next agent"
+group = "Move"
+
+[[micromanage]]
+keys = "d"
+action = "ToggleFullDiff"
+desc = "full diff on or off"
+group = "Watch"
+
+[[micromanage]]
+keys = "x"
+action = "StopAgent"
+desc = "stop this agent"
+group = "Watch"
+
+[[micromanage]]
+keys = "X"
+action = "StopSwarm"
+desc = "stop everyone"
+group = "Watch"
+
+[[micromanage]]
+keys = "p"
+action = "PauseAgent"
+desc = "pause this agent"
+group = "Watch"
+
+[[micromanage]]
+keys = "r"
+action = "ResumeAgent"
+desc = "resume this agent"
+group = "Watch"
+
+[[micromanage]]
+keys = "i"
+action = "TypeToAgent"
+desc = "type to this agent"
+group = "Watch"
+
+[[micromanage]]
+keys = "<Space>"
+action = "Freeze"
+desc = "freeze the view to read"
+group = "Watch"
+
+[[micromanage]]
+keys = "G"
+action = "Live"
+desc = "back to live"
+group = "Watch"
+
+[[micromanage]]
+keys = "<Esc>"
+action = "Back"
+desc = "back one level"
+group = "Move"
+
+[[micromanage]]
+keys = "?"
+action = "Cheatsheet"
+desc = "hotkey cheatsheet"
+group = "Find"
+
+# ---- TRAY, sign-offs waiting for the boss ----
+[[tray]]
+keys = "j"
+action = "Down"
+desc = "next"
+group = "Move"
+
+[[tray]]
+keys = "k"
+action = "Up"
+desc = "previous"
+group = "Move"
+
+[[tray]]
+keys = "y"
+action = "Approve"
+desc = "approve"
+group = "Act"
+
+[[tray]]
+keys = "n"
+action = "Deny"
+desc = "deny"
+group = "Act"
+
+[[tray]]
+keys = "A"
+action = "ApproveAll"
+desc = "approve all"
+group = "Act"
+
+[[tray]]
+keys = "<Esc>"
+action = "Close"
+desc = "close"
+group = "Act"
+
+# ---- WORK ORDER, a plan waiting for approval ----
+[[workorder]]
+keys = "j"
+action = "Down"
+desc = "next unit"
+group = "Move"
+
+[[workorder]]
+keys = "k"
+action = "Up"
+desc = "previous unit"
+group = "Move"
+
+[[workorder]]
+keys = "<Space>"
+action = "ToggleUnit"
+desc = "include or drop this unit"
+group = "Act"
+
+[[workorder]]
+keys = "a"
+action = "Approve"
+desc = "approve the work order"
+group = "Act"
+
+[[workorder]]
+keys = "r"
+action = "Reject"
+desc = "send it back with a note"
+group = "Act"
+
+[[workorder]]
+keys = "<Esc>"
+action = "Close"
+desc = "close"
+group = "Act"

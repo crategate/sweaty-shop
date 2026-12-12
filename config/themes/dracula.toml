@@ -1,0 +1,41 @@
+# Dracula. An alternate dark theme for Catwalk and Micromanage.
+
+bg = "#282a36"
+text = "#f8f8f2"
+dim = "#6272a4"
+emphasis = "#f8f8f2"
+heading = "#ffb86c"
+border = "#44475a"
+border_focus = "#bd93f9"
+selection = "#44475a"
+boss = "#8be9fd"
+staff = "#f8f8f2"
+tool = "#bd93f9"
+reasoning = "#6272a4"
+error = "#ff5555"
+warn = "#ffb86c"
+wait = "#f1fa8c"
+ok = "#50fa7b"
+running = "#8be9fd"
+
+mode_normal_fg = "#282a36"
+mode_normal_bg = "#f8f8f2"
+mode_insert_fg = "#282a36"
+mode_insert_bg = "#8be9fd"
+mode_command_fg = "#282a36"
+mode_command_bg = "#bd93f9"
+
+flash_line = "#343746"
+flash_char = "#50fa7b"
+flash_char_text = "#282a36"
+flash_remove = "#ff5555"
+flash_line_ms = 600
+flash_char_ms = 400
+
+kw = "#ff79c6"
+str = "#f1fa8c"
+comment = "#6272a4"
+num = "#bd93f9"
+fn = "#50fa7b"
+typ = "#8be9fd"
+op = "#f8f8f2"
