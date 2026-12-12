@@ -82,7 +82,11 @@ Money is last. Subscription credits are already paid for. A pay as you go model 
 | GLM-5.3 | Nothing by default | Best published security numbers. 1.5x the credits of 5.4 |
 | GLM-5.3-Flash | Classify, extract, summarize, small edits, first pass review, screenshots | About a quarter of 5.4's credits during its promo. Multimodal |
 | Kimi `k3.1-pro` | Hardest problems, 1M context, last resort | 3T-class, thinking only. Pay as you go at $2 in and $10 out per million |
+| DeepSeek Flash | Nothing by default | Priors from no benchmark. The ledger corrects them |
+| DeepSeek V4 Pro | Nothing by default | The same. Pay as you go |
 | Local | Intern grade units | Zero credits, most deterministic |
+
+A model can clear a floor through its effort. Flash meets the `code` floor at `max` and nowhere else, so a medium code unit goes to Flash at max. The router balances the pass against the output each effort writes, and `output_factor` in `models.toml` says how much a model thinks.
 
 Sources. [shelf: harness/models/glm-5.4] [shelf: harness/models/glm-5.3] [shelf: harness/models/glm-5.3-flash] [shelf: harness/providers/kimi-api-platform]
 

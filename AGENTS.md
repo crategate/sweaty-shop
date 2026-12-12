@@ -9,6 +9,8 @@ A local first, keyboard only, vim mode Rust TUI where the boss runs a staff of a
 - `cargo run -- run "<prompt>"` — headless single agent
 - `cargo run` — the TUI
 - `cargo run -- keys` — the hotkey cheatsheet on its own
+- `cargo run -- plan "<brief>" --yes` — Kim's intake, work order, and Budget Card, saved to its shift
+- `cargo run -- order <order.json>` — run an approved order headless, merge, report
 
 ## Non-Negotiable Invariants
 1. **Hands off the keyboard.** In INSERT, no async event changes the mode, moves focus, drops or rebinds a key, or covers the composer. The mode changes only on the boss's own key. Fuzz tested.

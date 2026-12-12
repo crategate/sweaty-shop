@@ -20,6 +20,8 @@ syntect = { workspace = true }
 similar = { workspace = true }
 serde = { workspace = true }
 toml = { workspace = true }
+serde_json = { workspace = true }
+chrono = { workspace = true }
 tracing = { workspace = true }
 
 [dev-dependencies]

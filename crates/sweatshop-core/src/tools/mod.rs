@@ -41,6 +41,8 @@ pub struct ToolCtx {
     pub agent: AgentId,
     /// Directories this agent may write. Empty means the whole project.
     pub scope: Vec<PathBuf>,
+    /// Where this agent works. Commands run there and relative paths land there.
+    pub home: PathBuf,
     pub rules: Arc<Rules>,
     /// Where a gate question goes. None means nobody can answer.
     pub approvals: Option<crate::policy::Approvals>,
@@ -283,7 +285,7 @@ pub async fn resolve(ctx: &ToolCtx, raw: &str, write: bool) -> Result<PathBuf, T
     } else if Path::new(raw).is_absolute() {
         PathBuf::from(raw)
     } else {
-        root.join(raw.trim_start_matches("./"))
+        ctx.home.join(raw.trim_start_matches("./"))
     };
     let path = physical(&lexical(&joined));
     let shown = path.display().to_string();
@@ -295,7 +297,8 @@ pub async fn resolve(ctx: &ToolCtx, raw: &str, write: bool) -> Result<PathBuf, T
             "Refused. {shown} is a credential file. It is off limits to agents. If the boss wants it touched, he does it himself."
         )));
     }
-    if !path.starts_with(root) {
+    // A worktree counts as inside the project. So does the agent's own working directory.
+    if !path.starts_with(root) && !path.starts_with(&ctx.home) {
         gate(ctx, "path", Verdict::Ask("outside the project".into()), &shown, &format!("{shown}, {}", if write { "write" } else { "read" }))
             .await?;
     }
@@ -307,7 +310,7 @@ pub async fn resolve(ctx: &ToolCtx, raw: &str, write: bool) -> Result<PathBuf, T
 
 /// A path as the boss sees it. Relative to the project when inside it.
 pub fn rel(ctx: &ToolCtx, path: &Path) -> String {
-    match path.strip_prefix(&ctx.shop.root) {
+    match path.strip_prefix(&ctx.shop.root).or_else(|_| path.strip_prefix(&ctx.home)) {
         Ok(rel) => rel.display().to_string(),
         Err(_) => path.display().to_string(),
     }

@@ -1,10 +1,15 @@
 use std::io::{IsTerminal, Write};
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use clap::{Parser, Subcommand};
 use sweatshop_core::ctx::AppCtx;
 use sweatshop_core::event::Event;
-use sweatshop_core::{agent, ping, shift, Bus};
+use sweatshop_core::kim::Proposal;
+
+use anyhow::Context;
+use sweatshop_core::workorder::{self, Plan, Status};
+use sweatshop_core::{agent, kim, ping, router, shift, swarm, Bus};
 use tokio_util::sync::CancellationToken;
 
 #[derive(Parser)]
@@ -60,6 +65,22 @@ enum Cmd {
     Shifts,
     /// The hotkey cheatsheet on its own
     Keys,
+    /// Take a brief through the clarity gate and write a priced work order
+    Plan {
+        /// The brief
+        brief: Vec<String>,
+        /// Take every default and ask nothing
+        #[arg(long)]
+        yes: bool,
+        /// Check a saved order instead of writing one
+        #[arg(long)]
+        validate: Option<PathBuf>,
+    },
+    /// Run a saved work order through the swarm and print the report
+    Order {
+        /// The order `sweatshop plan` wrote
+        file: PathBuf,
+    },
 }
 
 #[derive(Subcommand)]
@@ -178,13 +199,174 @@ async fn headless_run(
     Ok(())
 }
 
+/// Read a saved order. It is what `sweatshop plan` wrote, a plan with its card.
+fn read_order(file: &std::path::Path) -> anyhow::Result<Proposal> {
+    let value: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(file)?).with_context(|| format!("reading {}", file.display()))?;
+    serde_json::from_value(value).context("the file is not a work order the Shop wrote. Write one with sweatshop plan")
+}
+
+/// Check an order against everything that can be checked without a model, and
+/// say what is wrong with it.
+fn check(order: &workorder::WorkOrder, shop: &AppCtx) -> anyhow::Result<()> {
+    let report = workorder::validate(order, &shop.router.known(), &kim::payroll(&shop.staff));
+    for problem in report.problems.iter().chain(&report.warnings) {
+        let unit = problem.unit.as_deref().map(|unit| format!("{unit}: ")).unwrap_or_default();
+        println!("{} {unit}{}", if report.problems.contains(problem) { "problem" } else { "warning" }, problem.text);
+    }
+    if !report.is_clear() {
+        anyhow::bail!("{} problems. Nothing runs until they are fixed", report.problems.len());
+    }
+    Ok(())
+}
+
+/// Take a brief through the clarity gate and write a priced work order. Kim
+/// reads, asks on stdin with his default beside each question, writes, and the
+/// harness validates and prices. Nothing is spent on the work itself.
+async fn headless_plan(ctx: AppCtx, brief: Vec<String>, yes: bool, validate: Option<PathBuf>) -> anyhow::Result<()> {
+    let shop = Arc::new(ctx);
+    if let Some(file) = validate {
+        let proposal = read_order(&file)?;
+        return check(&proposal.plan.order, &shop);
+    }
+    let text = brief.join(" ");
+    if text.trim().is_empty() {
+        anyhow::bail!("plan needs a brief");
+    }
+    let store = Arc::new(shift::ShiftStore::create(&shop.paths.data_dir, &shop.cwd)?);
+    store.set_title(&text.chars().take(80).collect::<String>())?;
+    let bus = Bus::new();
+    tokio::spawn(agent::record(store.clone(), shop.secrets.clone(), bus.subscribe()));
+    tokio::spawn({
+        let mut notices = bus.subscribe();
+        async move {
+            while let Ok(event) = notices.recv().await {
+                if let Event::Notice { text } = event.as_ref() {
+                    eprintln!("{text}");
+                }
+            }
+        }
+    });
+    let token = CancellationToken::new();
+    let mut intake = kim::read(&shop, &store, &bus, &text, None, 0, token.clone()).await.map_err(anyhow::Error::msg)?;
+    if kim::gate(&intake, 0) == kim::Gate::Small {
+        println!("Kim calls this a small ask, with no plan to write. Send it straight.");
+        println!("  sweatshop run \"{text}\"");
+        return Ok(());
+    }
+    if kim::gate(&intake, 0) == kim::Gate::Ask {
+        println!("Kim asks. Enter takes his default.");
+        let mut reply = String::new();
+        for question in intake.open() {
+            println!("  {}  {}\n      default  {}", question.id, question.ask, question.default);
+            if !yes {
+                print!("{}: ", question.id);
+                std::io::stdout().flush()?;
+                let mut line = String::new();
+                std::io::stdin().read_line(&mut line)?;
+                reply.push_str(&format!("{}: {}\n", question.id, line.trim()));
+            }
+        }
+        // A blank answer is the default, and so is a question left out of the template.
+        intake = kim::parse_reply(&reply, &intake).unwrap_or_else(|| intake.clone());
+        for question in &mut intake.open_questions {
+            if question.answer.is_none() {
+                question.answer = Some(question.default.clone());
+            }
+        }
+        bus.publish(Event::Intake { json: serde_json::to_value(&intake)? });
+    }
+    let order = kim::write(&shop, &store, &bus, None, &text, &intake, token).await.map_err(anyhow::Error::msg)?;
+    check(&order, &shop)?;
+    let at = chrono::Utc::now();
+    let (spent, blocked, results) = (shop.ledger.window(at - chrono::Duration::hours(5)), router::blocked(&shop).await, shop.results.all());
+    let proposal = kim::propose(&text, intake, order, &kim::Market { catalog: &shop.catalog, rules: &shop.router, results: &results, ledger: &shop.ledger, spent: &spent, blocked: &blocked, at }, shop.cfg.agent.max_turns, shop.cfg.agent.overrun_ratio).map_err(anyhow::Error::msg)?;
+    let path = store.dir.join("order.json");
+    store.save_json("order.json", &serde_json::to_value(&proposal)?)?;
+    println!("{}\n", proposal.plan.order.goal);
+    println!("estimate {:.3} credits, night shift {:.3}, ceiling {} credits, {} turns, {} minutes", proposal.card.credits, proposal.card.night_credits, proposal.plan.order.ceiling.credits, proposal.plan.order.ceiling.turns, proposal.plan.order.ceiling.minutes);
+    for windows in &proposal.card.windows {
+        println!("  {}  {:.1}% of the 5 hour window, {:.1}% of the week", windows.provider, windows.five_hour.percent(proposal.card.credits), windows.weekly.as_ref().map_or(0.0, |week| week.percent(proposal.card.credits)));
+    }
+    for unit in &proposal.plan.order.units {
+        let work = proposal.lines.iter().find(|line| line.unit == unit.id && line.stage == workorder::Stage::Work);
+        println!("  {:<14} {:<10} {:<16} {:<5} {:>8.3} credits  {}", unit.id, unit.kind, work.map_or(String::new(), |line| line.pick.model.clone()), work.map_or(String::new(), |line| line.pick.effort.clone()), proposal.plan.estimate(&unit.id, &proposal.lines).credits, unit.check.text());
+    }
+    for problem in &workorder::validate(&proposal.plan.order, &shop.router.known(), &kim::payroll(&shop.staff)).warnings {
+        println!("  judgment check  {}", problem.text);
+    }
+    println!("\nsaved to {}", path.display());
+    println!("run it with   sweatshop order {}", path.display());
+    Ok(())
+}
+
+/// Run a saved order through the swarm. Nobody can answer a gate, so nothing
+/// asks. Each unit that passes its check and its lead comes back on its own.
+async fn headless_order(ctx: AppCtx, file: PathBuf) -> anyhow::Result<()> {
+    let mut proposal = read_order(&file)?;
+    let shop = Arc::new(ctx);
+    check(&proposal.plan.order, &shop)?;
+    proposal.plan.status = Status::Approved;
+    let store = Arc::new(shift::ShiftStore::create(&shop.paths.data_dir, &shop.cwd)?);
+    store.set_title(&proposal.plan.order.goal.chars().take(80).collect::<String>())?;
+    let bus = Bus::new();
+    tokio::spawn(agent::record(store.clone(), shop.secrets.clone(), bus.subscribe()));
+    let handle = swarm::start(shop.clone(), store.clone(), bus.clone(), proposal.plan, proposal.lines, CancellationToken::new()).await.map_err(anyhow::Error::msg)?;
+    tokio::spawn({
+        let token = handle.token.clone();
+        async move {
+            if tokio::signal::ctrl_c().await.is_ok() {
+                token.cancel();
+            }
+        }
+    });
+    let mut done = handle.done;
+    let mut rx = bus.subscribe();
+    let mut said_stopped = std::collections::HashSet::new();
+    let joined = loop {
+        tokio::select! {
+            // Read once. A handle polled again after it finished panics.
+            joined = &mut done => break joined,
+            event = rx.recv() => match event {
+                Ok(event) => match event.as_ref() {
+                    Event::Notice { text } => println!("{text}"),
+                    Event::AgentStopped { agent, reason } if reason != "done" && said_stopped.insert(agent.0.clone()) => println!("  {} stopped. {reason}", agent),
+                    // Nobody is at a desk to press m, so each verified unit comes back on its own.
+                    Event::WorkOrder { json } => {
+                        if let Ok(plan) = serde_json::from_value::<Plan>(json.clone()) {
+                            for index in plan.mergeable() {
+                                let _ = handle.commands.send(swarm::Command::Merge(index));
+                            }
+                        }
+                    }
+                    _ => {}
+                },
+                // Behind or closed changes nothing. The order still ends on its own.
+                Err(_) => {}
+            },
+        }
+    };
+    while let Ok(event) = rx.try_recv() {
+        if let Event::Notice { text } = event.as_ref() {
+            println!("{text}");
+        }
+    }
+    let plan = joined?;
+    println!("\n{}", plan.report.as_deref().unwrap_or_default());
+    let failed = plan.progress.iter().filter(|progress| matches!(progress.state, workorder::State::Failed | workorder::State::Stopped | workorder::State::Skipped)).count();
+    println!("shift {}. Spent {} of an estimated {}.", store.id, plan.spent(), plan.estimated);
+    if failed > 0 {
+        anyhow::bail!("{failed} of {} units did not finish", plan.order.units.len());
+    }
+    Ok(())
+}
+
 fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
     let cwd = std::env::current_dir()?;
     let ctx = AppCtx::load(cwd)?;
     let _guard = init_logging(&ctx.paths.log_dir());
     let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
-    runtime.block_on(async move {
+    let outcome = runtime.block_on(async move {
         match cli.cmd.unwrap_or(Cmd::Desk) {
             Cmd::Desk => sweatshop_tui::app::run(ctx, sweatshop_tui::app::Options { shift: cli.shift }).await?,
             Cmd::Models { cmd: ModelsCmd::Ping } => {
@@ -223,11 +405,16 @@ fn main() -> anyhow::Result<()> {
                     println!("{}  {}  {}", meta.id, meta.created, meta.title);
                 }
             }
+            Cmd::Plan { brief, yes, validate } => headless_plan(ctx, brief, yes, validate).await?,
+            Cmd::Order { file } => headless_order(ctx, file).await?,
             Cmd::Keys => {
                 let keymap = sweatshop_tui::keymap::Keymap::load(&ctx.paths)?;
                 print!("{}", sweatshop_tui::keymap::cheatsheet(&keymap));
             }
         }
         anyhow::Ok(())
-    })
+    });
+    // The recorder finishes writing the shift before the process goes.
+    runtime.shutdown_timeout(std::time::Duration::from_secs(3));
+    outcome
 }

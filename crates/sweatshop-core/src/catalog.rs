@@ -73,11 +73,19 @@ pub struct Quota {
 #[derive(Clone, Debug, Deserialize)]
 pub struct OffPeak {
     pub discount: f64,
+    #[serde(default)]
     pub tz_offset_hours: i32,
     /// Weekdays, Monday is 1.
+    #[serde(default)]
     pub days: Vec<u32>,
+    #[serde(default)]
     pub start_hour: u32,
+    #[serde(default)]
     pub end_hour: u32,
+    /// Peak windows on the UTC clock, each `"HH-HH"`. Some vendors peak twice a
+    /// day and say so in UTC. When this is set, the local window above is not read.
+    #[serde(default)]
+    pub peak_hours_utc: Vec<String>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -99,6 +107,18 @@ pub struct Model {
     /// Extra settings merged into every request body for this model.
     #[serde(default)]
     pub extra_body: Option<toml::Value>,
+    /// The vendor reads the reasoning of every earlier assistant turn, tools or
+    /// not, and refuses the call without it.
+    #[serde(default)]
+    pub reasoning_every_turn: bool,
+    /// How much more output this model writes for the same work. A thinking
+    /// model reasons in output tokens.
+    #[serde(default = "one")]
+    pub output_factor: f64,
+}
+
+fn one() -> f64 {
+    1.0
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq)]
@@ -220,7 +240,8 @@ impl Catalog {
         for part in provider.balance_pointer.trim_start_matches('/').split('/') {
             cur = &cur[part];
         }
-        Ok(cur.as_f64())
+        // Some platforms write a balance as text.
+        Ok(cur.as_f64().or_else(|| cur.as_str().and_then(|s| s.trim().parse().ok())))
     }
 
     /// Quota weight for one request on a model. 0 when the provider does not
@@ -238,6 +259,9 @@ impl Catalog {
 impl OffPeak {
     /// True inside the peak window, when the standard price applies.
     pub fn is_peak(&self, at: DateTime<Utc>) -> bool {
+        if !self.peak_hours_utc.is_empty() {
+            return self.days.contains(&at.weekday().number_from_monday()) && self.peak_hours_utc.iter().any(|window| in_window(window, at.hour()));
+        }
         let offset = FixedOffset::east_opt(self.tz_offset_hours * 3600).unwrap_or_else(|| FixedOffset::east_opt(0).unwrap());
         let local = at.with_timezone(&offset);
         let weekday = local.weekday().number_from_monday();
@@ -247,6 +271,13 @@ impl OffPeak {
         let in_hours = if start <= end { hour >= start && hour < end } else { hour >= start || hour < end };
         self.days.contains(&weekday) && in_hours
     }
+}
+
+/// Whether an hour falls in a `"HH-HH"` window. A window may cross midnight.
+fn in_window(window: &str, hour: u32) -> bool {
+    let Some((from, to)) = window.split_once('-') else { return false };
+    let (Ok(from), Ok(to)) = (from.trim().parse::<u32>(), to.trim().parse::<u32>()) else { return false };
+    if from <= to { hour >= from && hour < to } else { hour >= from || hour < to }
 }
 
 impl Provider {

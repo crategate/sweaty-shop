@@ -148,6 +148,24 @@ desc = "work order"
 group = "Watch"
 
 [[normal]]
+keys = "<Space> p"
+action = "Plan"
+desc = "turn the draft into a work order"
+group = "Act"
+
+[[normal]]
+keys = "<Space> q"
+action = "Clarity"
+desc = "answer the questions on a brief"
+group = "Act"
+
+[[normal]]
+keys = "<Space> ,"
+action = "Settings"
+desc = "settings and API keys"
+group = "Act"
+
+[[normal]]
 keys = "/"
 action = "Search"
 desc = "search"
@@ -543,6 +561,55 @@ desc = "send it back with a note"
 group = "Act"
 
 [[workorder]]
+keys = "m"
+action = "MergeUnit"
+desc = "bring this unit into your tree"
+group = "Act"
+
+[[workorder]]
+keys = "R"
+action = "ResumeSwarm"
+desc = "start the order again"
+group = "Act"
+
+[[workorder]]
+keys = "o"
+action = "ToggleReport"
+desc = "the report, or the units"
+group = "Watch"
+
+[[workorder]]
+keys = "<Esc>"
+action = "Close"
+desc = "close"
+group = "Act"
+
+# ---- CLARITY, questions on a brief, each with Kim's default ----
+[[clarity]]
+keys = "j"
+action = "Down"
+desc = "next question"
+group = "Move"
+
+[[clarity]]
+keys = "k"
+action = "Up"
+desc = "previous question"
+group = "Move"
+
+[[clarity]]
+keys = "a"
+action = "AcceptDefaults"
+desc = "take every default"
+group = "Act"
+
+[[clarity]]
+keys = "r"
+action = "Reply"
+desc = "answer in the draft"
+group = "Act"
+
+[[clarity]]
 keys = "<Esc>"
 action = "Close"
 desc = "close"

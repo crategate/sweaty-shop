@@ -39,6 +39,23 @@ balance_pointer = "/data/available_balance"
 # Read the shelf piece harness/providers/kimi-code before adding one.
 
 [[providers]]
+id = "deepseek"
+label = "DeepSeek API Platform, pay as you go"
+kind = "openai_chat"
+base_url = "https://api.deepseek.com/v1"
+api_key_env = "DEEPSEEK_API_KEY"
+billing = "usd"
+
+balance_url = "https://api.deepseek.com/user/balance"
+balance_pointer = "/balance_infos/0/total_balance"
+
+# Peak is two windows on the UTC clock, Monday to Friday. Off peak is half.
+[providers.off_peak]
+discount = 0.5
+days = [1, 2, 3, 4, 5]
+peak_hours_utc = ["01-04", "06-10"]
+
+[[providers]]
 id = "local"
 label = "Local llama.cpp"
 kind = "openai_chat"
@@ -56,6 +73,9 @@ context = 1000000
 max_out = 98304
 efforts = ["low", "high", "max"]
 requests = 1.0
+# It reasons in output tokens. Measured 2026-12-12, it wrote three and a half
+# times what Flash wrote on the same kind of unit, and cost seven times a turn.
+output_factor = 3.5
 
 [models.meters]
 input = 4.6
@@ -72,6 +92,8 @@ context = 1000000
 max_out = 98304
 efforts = ["low", "high", "max"]
 requests = 1.0
+# The same family and the same thinking. Inferred from 5.4, not measured.
+output_factor = 3.5
 
 [models.meters]
 input = 6.9
@@ -113,6 +135,42 @@ output = 10.00
 # assumes both, which is the higher number. Close it with models ping once the
 # account has a balance.
 cache_write = 2.00
+
+# DeepSeek prices are USD per million tokens at peak. Off peak is half.
+# A cache write costs nothing. Verified against the pricing page 2026-12-12.
+[[models]]
+id = "deepseek-flash"
+provider = "deepseek"
+context = 1048576
+max_out = 393216
+efforts = ["low", "high", "max"]
+reasoning_every_turn = true
+
+[models.prices]
+input = 0.30
+cached = 0.006
+output = 1.20
+cache_write = 0.0
+
+[models.extra_body]
+thinking = { type = "enabled" }
+
+[[models]]
+id = "deepseek-v4-pro"
+provider = "deepseek"
+context = 1048576
+max_out = 393216
+efforts = ["low", "high", "max"]
+reasoning_every_turn = true
+
+[models.prices]
+input = 1.32
+cached = 0.044
+output = 3.96
+cache_write = 0.0
+
+[models.extra_body]
+thinking = { type = "enabled" }
 
 [[models]]
 id = "local-qwen35-4b"

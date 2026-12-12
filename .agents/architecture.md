@@ -29,8 +29,9 @@ Headless core, thin client. One tokio task per agent. Everything is an event on 
 | `web` | Fetch with cache, search backends |
 | `budget` | Credit estimates, Budget Card, usage ledger |
 | `router` | Priors, ledger, the pick function |
-| `workorder` | Work Order, Intake, Goal types, validation, check runner |
-| `orchestrator` | Kim's flow, scheduler, swarm, gates, goal loop, waste flags |
+| `workorder` | Work Order and Goal types, validation, the contractor card |
+| `kim` | Intake, the clarity gate, the plan writer, pricing, the proposal, the goal |
+| `swarm` | Worktrees, the runs, the gates, the merge, windows and ceilings. `Labor` is the seam, and a scripted worker stands in under test |
 
 ## Event flow
 
@@ -64,7 +65,8 @@ Every assistant message that carries tool calls must be followed by a tool resul
 | Path | Holds |
 | --- | --- |
 | `~/.config/sweatshop/` | Overrides. `shop.toml`, `keymap.toml`, `themes/`, `staff/` |
-| `~/.local/share/sweatshop/shifts/<id>/` | `events.jsonl`, `draft.txt`, `checkpoints/`, `work_order.json` |
+| `~/.local/share/sweatshop/shifts/<id>/` | `events.jsonl`, `draft.txt`, `checkpoints/`, `tools/`, `order.json` from a headless plan |
+| `<project>/.sweatshop/worktrees/` | One worktree a unit. Excluded from a status. Gone once the unit merges |
 | `~/.local/share/sweatshop/usage.jsonl` | One line per model call, for the rolling credit windows |
 | `~/.local/share/sweatshop/ledger.jsonl` | One line per finished unit, for the router |
 | `~/.cache/sweatshop/web/` | Fetch cache |
@@ -78,8 +80,12 @@ Updated as work lands. Check here before assuming something exists.
 - [x] Core: OpenAI Chat Completions streaming, `models ping`. Z.ai live on three models, Jev live, Kimi wired to the pay as you go platform
 - [x] Core: tools, policy, checkpoints, agent loop, headless `run`, `undo`. Guards proven live on 2026-12-11
 - [x] Core: web fetch and search, bookshelf loader and tools, Jev client and tool. Proven live on 2026-12-11
-- [ ] TUI: keymap, themes, composer, Desk, Shop Floor, tray, hints, cheatsheet window
-- [ ] TUI: Micromanage, Catwalk, change flash, syntax highlighting
-- [ ] Stage 2: Kim, clarity gate, Work Order, Budget Card
-- [ ] Stage 2: swarm, worktrees, gates, waste flags
-- [ ] Stage 2: goal mode, router, ledger, persona weight
+- [x] TUI: keymap, themes, composer, Desk, Shop Floor, tray, hints, cheatsheet. Proven live in a pty on 2026-12-12
+- [x] TUI: Micromanage, Catwalk, change flash, syntax highlighting. A real run and a real gate watched through them
+- [x] Stage 2: Kim's intake, clarity gate, plan writer, Budget Card, order, clarity, and settings popups. Proven live on 2026-12-12
+- [x] Stage 2: swarm, worktrees, gates, ceilings, window parking, merge. Live on a scratch repo on 2026-12-12. The last run of the day merged all six units of a five function job in 7 minutes for 47 credits against an estimate of 61, every unit on its first attempt
+- [x] Kim's short fuse retry for a model that thinks past its output. Built and unit tested around its neighbors, not yet seen live, because the next plan passed without it
+- [x] Stage 2: goal mode, router with priors and ledger, persona weight, DeepSeek on its own key
+- [x] Core: estimates calibrated from three live orders, the policy tokenizer fixed on real commands, a still TUI writes nothing
+- [ ] Headless `plan` and `order` are proven live. The goal loop is proven under a scripted worker only
+- [ ] Next. Local model leg, MCP client and Brave control, shift list and fork, step digest

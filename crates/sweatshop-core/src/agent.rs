@@ -3,7 +3,7 @@
 
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use chrono::Utc;
 use futures::StreamExt;
@@ -26,11 +26,13 @@ pub struct Caps {
     pub max_turns: u32,
     pub max_output_tokens: u64,
     pub stall_secs: u64,
+    /// A spend the run may not pass. A unit gets its estimate times the overrun ratio.
+    pub max_charge: Option<Charge>,
 }
 
 impl Caps {
     pub fn from_config(cfg: &ShopConfig) -> Self {
-        Caps { max_turns: cfg.agent.max_turns, max_output_tokens: cfg.agent.max_output_tokens, stall_secs: cfg.agent.stall_secs }
+        Caps { max_turns: cfg.agent.max_turns, max_output_tokens: cfg.agent.max_output_tokens, stall_secs: cfg.agent.stall_secs, max_charge: None }
     }
 }
 
@@ -44,12 +46,19 @@ pub struct AgentSpec {
     pub system: String,
     /// The boss's message or the unit card. Becomes the last user turn.
     pub context: String,
+    /// What the desk shows for it, when the text is a prompt the harness wrote.
+    pub shown: Option<String>,
     /// Earlier turns of the same thread. Empty for a fresh contractor.
     pub history: Vec<ChatMessage>,
     pub tools: Vec<Arc<dyn Tool>>,
     pub caps: Caps,
     /// Directories this agent may write. Empty means the whole project.
     pub scope: Vec<PathBuf>,
+    /// Where this agent works. Commands run there and relative paths resolve against it.
+    /// A contractor in a swarm works in its own worktree.
+    pub home: PathBuf,
+    /// A reviewer reads and runs, and never writes. Its write tools are taken away.
+    pub readonly: bool,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -59,6 +68,10 @@ pub struct RunSummary {
     pub charge: Charge,
     /// Why the run ended, in words.
     pub reason: String,
+    /// The last text the agent said. A reply that is really JSON for the harness lands here.
+    pub reply: String,
+    /// Every waste flag raised during the run, each once.
+    pub flags: Vec<String>,
 }
 
 /// Who runs, on what, with which tools. The one builder the headless run and
@@ -108,10 +121,13 @@ pub fn spec_for(
         persona,
         system: prompt.system,
         context: prompt.context,
+        shown: None,
         history,
         tools,
         caps: Caps { max_turns: max_turns.unwrap_or(shop.cfg.agent.max_turns), ..Caps::from_config(&shop.cfg) },
         scope: vec![],
+        home: shop.root.clone(),
+        readonly: false,
     })
 }
 
@@ -130,7 +146,7 @@ pub async fn run(
     token: CancellationToken,
 ) -> RunSummary {
     let agent = spec.agent.clone();
-    bus.publish(Event::User { id: new_id("user"), agent: agent.clone(), text: spec.context.clone() });
+    bus.publish(Event::User { id: new_id("user"), agent: agent.clone(), text: spec.context.clone(), shown: spec.shown.clone() });
     bus.publish(Event::AgentStarted { agent: agent.clone(), model: spec.model.clone(), effort: spec.effort.clone(), persona: spec.persona });
     let summary = drive(shop, store, bus.clone(), approvals, spec, token).await;
     bus.publish(Event::AgentStopped { agent, reason: summary.reason.clone() });
@@ -173,6 +189,7 @@ async fn drive(
         bus: bus.clone(),
         agent: agent.clone(),
         scope: spec.scope.clone(),
+        home: spec.home.clone(),
         rules: shop.policy.clone(),
         approvals,
         strict: Default::default(),
@@ -181,11 +198,17 @@ async fn drive(
     let mut history = vec![ChatMessage::system(&spec.system)];
     history.extend(spec.history.iter().cloned());
     history.push(ChatMessage::user(&spec.context));
-    let specs = specs(&spec.tools);
+    // A reviewer never writes. The tools are not there to call.
+    let tools: Vec<Arc<dyn Tool>> =
+        if spec.readonly { spec.tools.iter().filter(|tool| !matches!(tool.spec().name.as_str(), "write" | "edit")).cloned().collect() } else { spec.tools.clone() };
+    let specs = specs(&tools);
     let stall = Duration::from_secs(spec.caps.stall_secs.max(1));
     let mut summary = RunSummary::default();
     let mut reason = String::from("done");
     let mut finished = false;
+    let mut watchdog = Watchdog::default();
+    // A unit with a file scope is expected to change a file. A read-only kind is not.
+    let expects_change = !spec.scope.is_empty() && tools.iter().any(|tool| tool.spec().name == "write");
 
     for turn in 0..spec.caps.max_turns {
         summary.turns = turn + 1;
@@ -193,6 +216,7 @@ async fn drive(
             reason = "stopped by the boss".into();
             break;
         }
+        let turn_started = Instant::now();
         let body = openai::build_body(&model, &history, &specs, &spec.effort, spec.caps.max_output_tokens);
         let mut stream = openai::stream(shop.llm.clone(), &provider.base_url, key.clone(), &shop.cfg.web.user_agent, body);
         let mut acc = openai::TurnAcc::default();
@@ -218,6 +242,9 @@ async fn drive(
             break;
         }
         acc.finish();
+        if !acc.text.trim().is_empty() {
+            summary.reply = acc.text.clone();
+        }
         let usage = acc.usage.unwrap_or_else(|| estimate(&history, &acc));
         let charge = shop.catalog.charge(&model.id, &usage, Utc::now());
         summary.usage += usage;
@@ -241,6 +268,19 @@ async fn drive(
             charge,
         });
         tracing::info!(agent = %agent, model = %model.id, input = usage.input, output = usage.output, %charge, "turn {} of {}", turn + 1, spec.caps.max_turns);
+        // A unit that outran its estimate stops there. The rest of the order keeps its budget.
+        if let Some(cap) = spec.caps.max_charge {
+            let over = (cap.credits > 0.0 && summary.charge.credits > cap.credits) || (cap.usd > 0.0 && summary.charge.usd > cap.usd);
+            if over {
+                watchdog.flag(&bus, &agent, "overrun", true);
+                reason = format!("overran its estimate, {summary} against {cap}", summary = summary.charge);
+                break;
+            }
+        }
+        // A long think with no tool call is a model talking to itself.
+        if acc.calls.is_empty() && turn_started.elapsed() >= Duration::from_secs(LONG_THINK_SECS) {
+            watchdog.flag(&bus, &agent, "long think", true);
+        }
 
         let stop = if acc.calls.is_empty() { StopReason::Stop } else { StopReason::ToolCalls };
         let event = Event::Assistant {
@@ -255,7 +295,15 @@ async fn drive(
         };
         bus.publish(event.clone());
         if acc.calls.is_empty() {
-            finished = true;
+            // No calls and no words is not an answer. Live, a thinking model
+            // spent its whole output budget on reasoning, and the vendor still
+            // said stop. Said as it is, so the log does not call it done.
+            let mute = acc.text.trim().is_empty();
+            finished = !mute;
+            if mute {
+                summary.reply.clear();
+                reason = format!("thought for {} output tokens and said nothing", usage.output);
+            }
             break;
         }
         history.push(ChatMessage::assistant(&event).expect("an Assistant event builds an assistant message"));
@@ -267,7 +315,7 @@ async fn drive(
             } else {
                 tokio::select! {
                     _ = token.cancelled() => None,
-                    output = run_tool(&tool_ctx, &spec.tools, call) => Some(output),
+                    output = run_tool(&tool_ctx, &tools, call) => Some(output),
                 }
             };
             let (tool, output) = match output {
@@ -292,13 +340,27 @@ async fn drive(
                     checkpoint: change.checkpoint.clone(),
                     after: change.after.clone(),
                 });
+                watchdog.changed(&bus, &agent);
             }
             let _ = store.save_tool_output(&call.id, &output.content);
             let seen = if output.ok { cap_end(&output.content, HISTORY_BYTES, "tool output") } else { format!("ERROR. {}", cap_end(&output.content, HISTORY_BYTES, "tool output")) };
             history.push(ChatMessage::tool(&call.id, seen));
+            // The waste flags. A loop that stopped progressing stops here.
+            let waste = watchdog.tool(&bus, &agent, &tool, &call.arguments.to_string(), output.ok, &output.summary).or_else(|| watchdog.step(&bus, &agent, expects_change));
+            if let Some(why) = waste {
+                reason = why;
+                // The calls after it are not run. A tool call must always be answered.
+                for rest in acc.calls.iter().skip_while(|c| c.id != call.id).skip(1) {
+                    history.push(ChatMessage::tool(&rest.id, "Not run. The run was stopped for wasting steps."));
+                }
+                break;
+            }
         }
         if token.is_cancelled() {
             reason = "stopped by the boss".into();
+            break;
+        }
+        if reason != "done" {
             break;
         }
     }
@@ -307,6 +369,7 @@ async fn drive(
         reason = format!("hit the turn cap of {} without finishing", spec.caps.max_turns);
     }
     summary.reason = reason;
+    summary.flags = watchdog.raised;
     summary
 }
 
@@ -333,6 +396,75 @@ fn publish_delta(bus: &Bus, agent: &AgentId, item: &StreamItem) {
     }
 }
 
+/// How long a turn with no tool call may run before it is a long think.
+const LONG_THINK_SECS: u64 = 120;
+/// Tool steps without a file change before the flag, and before the stop.
+const QUIET_FLAG: u32 = 8;
+const QUIET_STOP: u32 = 16;
+
+/// Watches one run for waste. Kim's stop rules and the boss in Micromanage read
+/// the same flags. [shelf: .agents/work-modes]
+#[derive(Default)]
+struct Watchdog {
+    last_call: Option<(String, String)>,
+    repeats: u32,
+    last_error: Option<String>,
+    errors: u32,
+    /// Tool steps since a file last changed.
+    quiet: u32,
+    /// Every flag raised so far, each once.
+    raised: Vec<String>,
+}
+
+impl Watchdog {
+    /// A tool came back. Some returns the reason the run must stop.
+    fn tool(&mut self, bus: &Bus, agent: &AgentId, tool: &str, args: &str, ok: bool, summary: &str) -> Option<String> {
+        let call = (tool.to_string(), args.to_string());
+        self.repeats = if self.last_call.as_ref() == Some(&call) { self.repeats + 1 } else { 1 };
+        self.last_call = Some(call);
+        self.flag(bus, agent, "repeated command", self.repeats >= 2);
+        if self.repeats >= 3 {
+            return Some(format!("ran {tool} with the same arguments {} times in a row, and nothing changed between", self.repeats));
+        }
+        if ok {
+            self.errors = 0;
+            self.last_error = None;
+        } else {
+            self.errors = if self.last_error.as_deref() == Some(summary) { self.errors + 1 } else { 1 };
+            self.last_error = Some(summary.to_string());
+            self.flag(bus, agent, "same error", self.errors >= 2);
+            if self.errors >= 3 {
+                return Some(format!("hit the same error {} times in a row. {summary}", self.errors));
+            }
+        }
+        None
+    }
+
+    /// A tool step went by.
+    fn step(&mut self, bus: &Bus, agent: &AgentId, expects_change: bool) -> Option<String> {
+        self.quiet += 1;
+        if !expects_change {
+            return None;
+        }
+        self.flag(bus, agent, "no change", self.quiet >= QUIET_FLAG);
+        (self.quiet >= QUIET_STOP).then(|| format!("took {} tool steps and no file changed", self.quiet))
+    }
+
+    /// A file changed. Everything it was counting starts over.
+    fn changed(&mut self, bus: &Bus, agent: &AgentId) {
+        self.quiet = 0;
+        self.repeats = 0;
+        self.flag(bus, agent, "no change", false);
+    }
+
+    fn flag(&mut self, bus: &Bus, agent: &AgentId, flag: &str, on: bool) {
+        if on && !self.raised.iter().any(|f| f == flag) {
+            self.raised.push(flag.to_string());
+        }
+        bus.publish(Event::Flag { agent: agent.clone(), flag: flag.into(), on });
+    }
+}
+
 /// Alive but quiet is different from hung. A heartbeat every five seconds says alive.
 fn ticker(bus: Bus, agent: AgentId, token: CancellationToken) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
@@ -349,7 +481,8 @@ fn ticker(bus: Bus, agent: AgentId, token: CancellationToken) -> tokio::task::Jo
 
 /// Rebuild one agent's thread from the shift log, so the next message lands on
 /// top of everything already said. A thread that ended in unanswered calls gets
-/// "interrupted" for each, because a tool call must always be answered.
+/// "interrupted" for each, because a tool call must always be answered. The
+/// reasoning of every earlier turn is left out, because this is a new turn.
 pub fn history_from_log(store: &ShiftStore, agent: &AgentId) -> Vec<ChatMessage> {
     let mut out: Vec<ChatMessage> = Vec::new();
     for event in store.load() {
@@ -357,7 +490,11 @@ pub fn history_from_log(store: &ShiftStore, agent: &AgentId) -> Vec<ChatMessage>
         match &event {
             Event::User { text, .. } if mine => out.push(ChatMessage::user(text)),
             Event::Assistant { tool_calls, .. } if mine => {
-                if let Some(message) = ChatMessage::assistant(&event) {
+                // A new message starts a new turn. The reasoning of an earlier
+                // turn stays out of it, as the vendors ask. Only a tool loop in
+                // progress carries its own reasoning.
+                if let Some(mut message) = ChatMessage::assistant(&event) {
+                    message.reasoning_content = None;
                     out.push(message);
                 }
                 for call in tool_calls {
@@ -437,6 +574,7 @@ fn redact_value(value: &mut serde_json::Value, secrets: &Secrets) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::event::ToolCallRec;
 
     #[test]
     fn a_shift_line_never_carries_a_key() {
@@ -449,5 +587,69 @@ mod tests {
         let text = value.to_string();
         assert!(!text.contains("sk-abcdefghijkl") && !text.contains("ghp_"));
         assert!(text.contains("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"), "a checkpoint id is a hash, not a key");
+    }
+
+    #[test]
+    fn a_new_message_leaves_the_reasoning_of_earlier_turns_out() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ShiftStore::create(dir.path(), std::path::Path::new("/tmp")).unwrap();
+        let kim = AgentId::from("kim");
+        let say = |reasoning: &str, text: &str, calls: Vec<ToolCallRec>, stop| {
+            store
+                .append(&Event::Assistant { id: new_id("a"), agent: kim.clone(), model: "glm-5.4".into(), reasoning: reasoning.into(), text: text.into(), tool_calls: calls, usage: Usage::default(), stop })
+                .unwrap();
+        };
+        store.append(&Event::User { id: "1".into(), agent: kim.clone(), text: "read the brief".into(), shown: None }).unwrap();
+        say("which files", "", vec![ToolCallRec { id: "call_1".into(), tool: "read".into(), arguments: serde_json::json!({}) }], StopReason::ToolCalls);
+        std::fs::create_dir_all(store.dir.join("tools")).unwrap();
+        std::fs::write(store.dir.join("tools").join("call_1.txt"), "the brief").unwrap();
+        say("now the answer", "{\"goal\": \"x\"}", vec![], StopReason::Stop);
+
+        let history = history_from_log(&store, &kim);
+        let roles: Vec<&str> = history.iter().map(|m| m.role.as_str()).collect();
+        assert_eq!(roles, ["user", "assistant", "tool", "assistant"]);
+        // Live, GLM answered an empty turn when an old tool loop came back with its reasoning.
+        assert!(history.iter().all(|m| m.reasoning_content.is_none()), "a new turn carries no old reasoning");
+        assert_eq!(history[1].tool_calls.as_ref().map(Vec::len), Some(1), "the calls stay, so every result has its question");
+        assert_eq!(history[2].tool_call_id.as_deref(), Some("call_1"));
+        assert_eq!(history[3].content, "{\"goal\": \"x\"}");
+    }
+
+    #[test]
+    fn the_watchdog_stops_a_run_that_repeats_or_fails_the_same_way() {
+        let bus = Bus::new();
+        let agent = AgentId::from("c-001");
+        let call = |w: &mut Watchdog, args: &str, ok: bool, summary: &str| w.tool(&bus, &agent, "bash", args, ok, summary);
+        let mut w = Watchdog::default();
+        assert!(call(&mut w, "ls", true, "$ ls").is_none());
+        assert!(call(&mut w, "ls", true, "$ ls").is_none(), "twice is a flag and not a stop");
+        assert!(call(&mut w, "ls", true, "$ ls").unwrap().contains("3 times in a row"));
+
+        // A file changed in between, so the repeat is a retest and not a loop.
+        let mut w = Watchdog::default();
+        call(&mut w, "cargo test", true, "ok");
+        call(&mut w, "cargo test", true, "ok");
+        w.changed(&bus, &agent);
+        assert!(call(&mut w, "cargo test", true, "ok").is_none());
+
+        let mut w = Watchdog::default();
+        assert!(call(&mut w, "a", false, "error[E0425]").is_none());
+        assert!(call(&mut w, "b", false, "error[E0425]").is_none());
+        assert!(call(&mut w, "c", false, "error[E0425]").unwrap().contains("same error 3 times"));
+        // A different error starts the count over.
+        let mut w = Watchdog::default();
+        call(&mut w, "a", false, "one");
+        call(&mut w, "b", false, "one");
+        assert!(call(&mut w, "c", false, "two").is_none());
+
+        let mut w = Watchdog::default();
+        for _ in 0..QUIET_STOP - 1 {
+            assert!(w.step(&bus, &agent, true).is_none());
+        }
+        assert!(w.step(&bus, &agent, true).unwrap().contains("no file changed"));
+        let mut w = Watchdog::default();
+        for _ in 0..200 {
+            assert!(w.step(&bus, &agent, false).is_none(), "a read-only kind is never stopped for not writing");
+        }
     }
 }

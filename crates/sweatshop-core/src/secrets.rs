@@ -23,6 +23,10 @@ impl std::fmt::Display for Secret {
 }
 
 impl Secret {
+    pub fn new(value: String) -> Secret {
+        Secret(value)
+    }
+
     pub fn expose(&self) -> &str {
         &self.0
     }
@@ -60,6 +64,22 @@ impl Secrets {
         Secrets { values }
     }
 
+    /// Hold a new value for this process, whatever the file or the shell says.
+    pub fn put(&mut self, name: &str, value: &str) {
+        self.values.insert(name.to_string(), value.to_string());
+    }
+
+    /// Where a key comes from, and whether it is there.
+    pub fn shell_or_file(name: &str) -> Source {
+        let exported = std::env::var_os(name).is_some_and(|v| !v.is_empty());
+        let filed = parse_dotenv(&Self::dotenv_path()).iter().any(|(k, v)| k == name && !v.is_empty());
+        match (exported, filed) {
+            (true, _) => Source::Shell,
+            (false, true) => Source::File,
+            (false, false) => Source::Missing,
+        }
+    }
+
     pub fn get(&self, name: &str) -> Option<Secret> {
         if name.is_empty() {
             return None;
@@ -88,6 +108,92 @@ impl Secrets {
         }
         out
     }
+}
+
+/// Where a key was read from.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Source {
+    /// An exported variable in the shell that started the Shop. It wins over the file.
+    Shell,
+    /// The key file.
+    File,
+    #[default]
+    Missing,
+}
+
+impl Source {
+    pub fn word(self) -> &'static str {
+        match self {
+            Source::Shell => "set, from your shell",
+            Source::File => "set, in the key file",
+            Source::Missing => "missing",
+        }
+    }
+
+    pub fn is_set(self) -> bool {
+        !matches!(self, Source::Missing)
+    }
+}
+
+/// Write one key into the dotenv file. Its line is replaced or added, nothing
+/// else in the file moves, and the file stays private to the boss. An empty
+/// value clears it. The value is never logged and never returned.
+pub fn set(name: &str, value: &str) -> std::io::Result<()> {
+    write_key(&Secrets::dotenv_path(), name, value)
+}
+
+fn write_key(path: &Path, name: &str, value: &str) -> std::io::Result<()> {
+    if name.is_empty() || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "a key needs a name of letters, digits, and underscores"));
+    }
+    if value.chars().any(|c| c.is_control()) {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "a key is one line"));
+    }
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let text = std::fs::read_to_string(path).unwrap_or_default();
+    let line = format!("{name}={}", value.trim());
+    let mut found = false;
+    let mut lines: Vec<String> = text
+        .lines()
+        .map(|raw| {
+            let name_part = raw.trim().strip_prefix("export ").unwrap_or(raw.trim()).split_once('=').map(|(k, _)| k.trim());
+            if name_part == Some(name) {
+                found = true;
+                line.clone()
+            } else {
+                raw.to_string()
+            }
+        })
+        .collect();
+    if !found {
+        if !text.is_empty() && !text.ends_with('\n') {
+            lines.push(String::new());
+        }
+        lines.push(line);
+    }
+    let mut out = lines.join("\n");
+    out.push('\n');
+    // Written beside the real file and renamed over it, so a crash leaves no half a key file.
+    let tmp = path.with_extension("env.tmp");
+    write_private(&tmp, out.as_bytes())?;
+    std::fs::rename(&tmp, &path)?;
+    Ok(())
+}
+
+/// Write a file only the boss can read.
+#[cfg(unix)]
+fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut file = std::fs::OpenOptions::new().create(true).write(true).truncate(true).mode(0o600).open(path)?;
+    file.write_all(bytes)
+}
+
+#[cfg(not(unix))]
+fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    std::fs::write(path, bytes)
 }
 
 /// Env var names that hold credentials. Child shells never see these, so
@@ -147,6 +253,25 @@ mod tests {
         let s = Secret("sk-abc".into());
         assert_eq!(format!("{s:?}"), "Secret([redacted])");
         assert_eq!(format!("{s}"), "[redacted]");
+    }
+
+    #[test]
+    fn a_key_is_swapped_into_the_file_and_nothing_else_moves() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("keys.env");
+        std::fs::write(&path, "# the boss's keys\nA=one\nexport B=\"two\"\n# a note\n").unwrap();
+        write_key(&path, "B", " sk-new-key ").unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(text, "# the boss's keys\nA=one\nB=sk-new-key\n# a note\n", "the comment and the other key stay where they were");
+        write_key(&path, "C", "three").unwrap();
+        assert!(text_end(&path).ends_with("C=three\n"));
+        write_key(&path, "C", "").unwrap();
+        assert!(parse_dotenv(&path).iter().any(|(k, v)| k == "C" && v.is_empty()), "an empty value clears it");
+        assert!(write_key(&path, "BAD NAME", "x").is_err() && write_key(&path, "A", "a\nb").is_err());
+    }
+
+    fn text_end(path: &std::path::Path) -> String {
+        std::fs::read_to_string(path).unwrap()
     }
 
     #[test]

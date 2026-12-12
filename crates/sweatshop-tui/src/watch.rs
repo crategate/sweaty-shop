@@ -464,7 +464,7 @@ mod tests {
         thread.turns = 3;
         thread.context = 12_345;
         thread.spent = sweatshop_core::event::Charge::credits(0.5);
-        let live = Live { threads: vec![thread], tray: Vec::new(), notice: None, info: Default::default(), shift: "shift-1".into(), private: false, landed: None };
+        let live = Live { threads: vec![thread], tray: Vec::new(), notice: None, info: Default::default(), shift: "shift-1".into(), private: false, landed: None, intake: None, proposal: None, plan: None, goal: None };
         let mut model = Model::new(keymap, live, now, "solarized-light", "solarized-dark");
         model.boss.reduce_motion = false;
         model

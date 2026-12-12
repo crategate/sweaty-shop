@@ -9,7 +9,18 @@ use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
 use sweatshop_core::event::{AgentId, Charge, Event};
+use sweatshop_core::kim::{Goal, Intake, Proposal};
 use sweatshop_core::tools::HISTORY_BYTES;
+use sweatshop_core::workorder::{Plan, Status as OrderStatus};
+
+/// The merge mode, in a word.
+pub(crate) fn merge_word(mode: sweatshop_core::workorder::Merge) -> &'static str {
+    match mode {
+        sweatshop_core::workorder::Merge::Ask => "merge is ask. The boss brings units back with m",
+        sweatshop_core::workorder::Merge::Auto => "merge is auto. It comes back when its gates pass",
+        sweatshop_core::workorder::Merge::Never => "merge is never. Branches stay where they are",
+    }
+}
 
 use crate::composer::Composer;
 use crate::keymap::{Action, Keymap, Match, Section};
@@ -255,6 +266,38 @@ pub struct Info {
     pub shifts: Vec<(String, String)>,
     /// The folder the shop is working in. Named on an empty desk.
     pub project: String,
+    /// Every key the Shop can take, and whether it is set.
+    pub keys: Vec<KeyRow>,
+    /// What the boss may change while the Shop is open.
+    pub settings: Vec<SettingRow>,
+}
+
+/// One API key in the settings.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct KeyRow {
+    pub label: String,
+    pub env: String,
+    pub source: sweatshop_core::secrets::Source,
+}
+
+/// One setting in the popup.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct SettingRow {
+    pub key: String,
+    pub name: String,
+    pub value: String,
+    pub what: String,
+}
+
+/// A key being swapped, or a setting being typed. The text lives here and
+/// nowhere else. It is never shown, saved, logged, or written to a shift.
+#[derive(Clone, Debug, PartialEq)]
+pub struct EditBox {
+    /// The env var for a key, or the setting's name.
+    pub name: String,
+    /// True for a key. Every character is a dot on screen.
+    pub key: bool,
+    pub buffer: Composer,
 }
 
 /// Everything the stream is allowed to append to.
@@ -267,6 +310,13 @@ pub struct Live {
     pub private: bool,
     /// When the last block landed anywhere. Drives the flash.
     pub landed: Option<Instant>,
+    /// Kim's last read of a brief, its questions and his defaults.
+    pub intake: Option<Intake>,
+    /// A plan priced and waiting on the boss.
+    pub proposal: Option<Proposal>,
+    /// An approved order and everything that has happened to it.
+    pub plan: Option<Plan>,
+    pub goal: Option<Goal>,
 }
 
 impl Live {
@@ -318,11 +368,12 @@ impl Live {
 /// That is all it can reach.
 pub fn reduce(live: &mut Live, event: &Event, now: Instant) {
     match event {
-        Event::User { id, agent, text } => {
+        Event::User { id, agent, text, shown } => {
             let thread = live.thread_mut(agent, "", now);
             // The same message may come round again on a replay. Its id says so.
             if !thread.blocks.iter().any(|b| matches!(b, Block::User { id: seen, .. } if seen == id)) {
-                push_block(thread, Block::User { id: id.clone(), text: display(text) }, now);
+                // A prompt the harness wrote shows its one-line name, and not its schema.
+                push_block(thread, Block::User { id: id.clone(), text: shown.as_deref().map_or_else(|| display(text), clean_line) }, now);
             }
         }
         Event::Assistant { agent, model, reasoning, text, tool_calls, stop, .. } => {
@@ -394,8 +445,9 @@ pub fn reduce(live: &mut Live, event: &Event, now: Instant) {
         }
         Event::AgentStopped { agent, reason } => {
             let thread = live.thread_mut(agent, "", now);
-            thread.state = if reason.starts_with("stalled") { AgentState::Stalled } else { AgentState::Done };
-            thread.now = reason.chars().take(80).collect();
+            thread.state = stopped_state(reason);
+            // A clean finish needs no reason. Anything else says why it stopped.
+            thread.now = if reason == "done" { "finished. Its reply is on the desk".into() } else { reason.chars().take(80).collect() };
             if reason != "done" {
                 push_block(thread, Block::Note { text: format!("stopped. {reason}") }, now);
             }
@@ -448,7 +500,31 @@ pub fn reduce(live: &mut Live, event: &Event, now: Instant) {
             set_flag(thread, flag, *on);
         }
         Event::Notice { text } => live.notice = Some((text.clone(), now)),
-        Event::WorkOrder { .. } | Event::Intake { .. } | Event::Goal { .. } => {}
+        // The latest snapshot of each is the truth, and it lands in the live half.
+        Event::Intake { json } => {
+            if let Ok(intake) = serde_json::from_value::<Intake>(json.clone()) {
+                live.intake = Some(intake);
+            }
+        }
+        Event::WorkOrder { json } => {
+            if let Ok(proposal) = serde_json::from_value::<Proposal>(json.clone()) {
+                if proposal.plan.status == OrderStatus::Waiting {
+                    live.proposal = Some(proposal);
+                } else {
+                    live.proposal = None;
+                    live.plan = Some(proposal.plan);
+                }
+            } else if let Ok(plan) = serde_json::from_value::<Plan>(json.clone()) {
+                // Once an order runs, nothing is waiting any more.
+                if plan.status != OrderStatus::Waiting {
+                    live.proposal = None;
+                }
+                live.plan = Some(plan);
+            }
+        }
+        Event::Goal { json } => {
+            live.goal = serde_json::from_value::<Goal>(json.clone()).ok();
+        }
         Event::Jev { .. } | Event::Idle => {}
     }
 }
@@ -457,6 +533,22 @@ fn set_flag(thread: &mut Thread, flag: &str, on: bool) {
     thread.flags.retain(|f| f != flag);
     if on {
         thread.flags.push(flag.to_string());
+    }
+}
+
+/// How a stopped agent sits on the floor. A clean finish and a stop by the
+/// boss are calm. Anything else is a stop rule firing, and that is trouble.
+fn stopped_state(reason: &str) -> AgentState {
+    match reason {
+        "done" | "stopped by the boss" => AgentState::Done,
+        other => {
+            let quiet = ["interrupted", "has a balance", "is not in models.toml", "no key", "has no model", "Not run"];
+            if quiet.iter().any(|known| other.contains(known)) {
+                AgentState::Done
+            } else {
+                AgentState::Stalled
+            }
+        }
     }
 }
 
@@ -503,6 +595,11 @@ fn push_reasoning(thread: &mut Thread, text: &str) {
         let safe = thread.reasoning.char_indices().find(|(i, _)| *i >= cut).map(|(i, _)| i).unwrap_or(cut);
         thread.reasoning.drain(..safe);
     }
+}
+
+/// A line a model or a file gave. No control character reaches a row.
+fn clean_line(text: &str) -> String {
+    text.chars().map(|c| if c.is_control() && c != '\n' { ' ' } else { c }).collect()
 }
 
 /// What the boss typed, without the index and shelf sections that rode along.
@@ -555,6 +652,18 @@ pub struct Boss {
     pub full_diff: bool,
     pub watch_offset: u16,
     pub themes: (String, String),
+    pub order_open: bool,
+    pub order_cursor: usize,
+    /// Unit ids the boss dropped from a waiting order, and everything that waited on them.
+    pub order_out: Vec<String>,
+    pub order_report: bool,
+    pub clarity_open: bool,
+    pub clarity_cursor: usize,
+    pub settings_open: bool,
+    pub settings_cursor: usize,
+    pub settings_edit: Option<EditBox>,
+    /// A note the boss is writing to send a plan back.
+    pub note: Option<Composer>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -597,6 +706,23 @@ pub enum Effect {
     NewShift,
     ReloadTheme,
     SetPrivate(bool),
+    /// Kim reads a brief. With a goal he keeps going until its check passes.
+    StartPlan { brief: String, goal: bool },
+    /// The boss answered the questions, or took every default.
+    AnswerIntake { text: String },
+    ApproveOrder,
+    RejectOrder { note: String },
+    MergeUnit(usize),
+    ResumeSwarm,
+    StopSwarm,
+    SetKey { name: String, value: String },
+    SetSetting { key: String, value: String },
+    /// No task owns the order any more. Its check on the goal runs next.
+    SwarmGone,
+    CheckGoal { argv: Vec<String>, cwd: String },
+    GoalChecked(Option<(bool, String)>),
+    RecordGoal(Goal),
+    NextRound { brief: String, goal: Goal },
 }
 
 /// What the last draw saw. Scrolling keys read it to leave follow mode cleanly.
@@ -657,6 +783,16 @@ impl Model {
             full_diff: false,
             watch_offset: 0,
             themes: (desk_theme.to_string(), watch_theme.to_string()),
+            order_open: false,
+            order_cursor: 0,
+            order_out: Vec::new(),
+            order_report: false,
+            clarity_open: false,
+            clarity_cursor: 0,
+            settings_open: false,
+            settings_cursor: 0,
+            settings_edit: None,
+            note: None,
         };
         Model { boss, live, vp: Viewport::default() }
     }
@@ -690,6 +826,21 @@ impl Model {
     /// A word from the runtime, where a notice from a key goes.
     pub fn notice(&mut self, text: impl Into<String>) {
         self.live.notice = Some((text.into(), Instant::now()));
+    }
+
+    /// Move the desk to Kim's thread, so his work on a brief is in front of the
+    /// boss. The boss's own key asked for it, so it is his change and not an event's.
+    pub fn watch_kim(&mut self, model: (String, String)) {
+        match self.live.threads.iter().position(|thread| thread.agent.0 == "kim") {
+            Some(index) => self.boss.cursor = index,
+            None if self.live.info.staff.iter().any(|(id, _, _)| id == "kim") => {
+                self.live.threads.push(Thread::new(AgentId::from("kim"), "Kim", &model.0, &model.1, Instant::now()));
+                self.boss.cursor = self.live.threads.len() - 1;
+            }
+            None => {}
+        }
+        self.boss.follow = true;
+        self.boss.view = View::Desk;
     }
 
     /// A new theme invalidates every wrapped block. They wrap again on the next draw.
@@ -774,11 +925,216 @@ fn on_key(boss: &mut Boss, live: &mut Live, vp: &Viewport, key: Key, _now: Insta
         }
         return vec![];
     }
+    // A key being typed is a box of its own. No other key means anything until it is done.
+    if let Some(entry) = boss.settings_edit.as_mut() {
+        match key {
+            Key::Esc => boss.settings_edit = None,
+            Key::Enter => {
+                let entry = boss.settings_edit.take().expect("checked just above");
+                let text = entry.buffer.text.trim().to_string();
+                return if entry.key { vec![Effect::SetKey { name: entry.name, value: text }] } else { vec![Effect::SetSetting { key: entry.name, value: text }] };
+            }
+            _ => edit(&mut entry.buffer, key),
+        }
+        return vec![];
+    }
+    // The popups take keys in NORMAL only. While the boss writes, every key is his.
+    if boss.mode == Mode::Normal {
+        if boss.settings_open {
+            return settings(boss, live, key);
+        }
+        if boss.note.is_some() {
+            return match key {
+                Key::Esc => {
+                    boss.note = None;
+                    vec![]
+                }
+                Key::Enter => {
+                    let text = boss.note.take().map(|note| note.text.trim().to_string()).unwrap_or_default();
+                    if text.is_empty() { vec![] } else { vec![Effect::RejectOrder { note: text }] }
+                }
+                _ => {
+                    edit(boss.note.as_mut().expect("checked just above"), key);
+                    vec![]
+                }
+            };
+        }
+        if boss.order_open {
+            return order_view(boss, live, key);
+        }
+        if boss.clarity_open {
+            return clarity_view(boss, live, key);
+        }
+    }
     match boss.mode {
         Mode::Command => command_mode(boss, live, key),
         Mode::Insert => insert_mode(boss, live, key),
         Mode::Normal => normal(boss, live, vp, key, _now),
     }
+}
+
+/// The settings popup. Keys and what the Shop does.
+fn settings(boss: &mut Boss, live: &mut Live, key: Key) -> Vec<Effect> {
+    let rows = live.info.keys.len() + live.info.settings.len();
+    match key {
+        Key::Esc => boss.settings_open = false,
+        Key::Char('j') | Key::Down => boss.settings_cursor = (boss.settings_cursor + 1).min(rows.saturating_sub(1)),
+        Key::Char('k') | Key::Up => boss.settings_cursor = boss.settings_cursor.saturating_sub(1),
+        Key::Enter => {
+            let keys = live.info.keys.len();
+            if let Some(row) = live.info.keys.get(boss.settings_cursor) {
+                boss.settings_edit = Some(EditBox { name: row.env.clone(), key: true, buffer: Composer::default() });
+            } else if let Some(row) = live.info.settings.get(boss.settings_cursor.saturating_sub(keys)) {
+                boss.settings_edit = Some(EditBox { name: row.key.clone(), key: false, buffer: Composer::load(&row.value) });
+            }
+        }
+        _ => {}
+    }
+    vec![]
+}
+
+/// The work order. A plan waiting on the boss, or one that is running.
+fn order_view(boss: &mut Boss, live: &mut Live, key: Key) -> Vec<Effect> {
+    boss.pending.push(key);
+    let matched = boss.keymap.match_chord(Section::Workorder, &boss.pending);
+    boss.pending.clear();
+    let Match::Hit(chord) = matched else { return vec![] };
+    let waiting = live.proposal.is_some();
+    let units = if waiting {
+        live.proposal.as_ref().map_or(0, |p| p.plan.order.units.len())
+    } else if boss.order_report {
+        // The report scrolls by row, and a wrapped row may be two.
+        live.plan.as_ref().and_then(|plan| plan.report.as_ref()).map_or(0, |report| report.lines().count() * 2)
+    } else {
+        live.plan.as_ref().map_or(0, |plan| plan.order.units.len())
+    };
+    match chord.action {
+        Action::Down | Action::Up => {
+            boss.order_cursor = match chord.action {
+                Action::Down => (boss.order_cursor + 1).min(units.saturating_sub(1)),
+                _ => boss.order_cursor.saturating_sub(1),
+            };
+        }
+        Action::ToggleUnit => {
+            let order = live.proposal.as_ref().map(|proposal| (proposal.plan.clone(), boss.order_cursor));
+            if let Some((plan, at)) = order.filter(|(plan, at)| *at < plan.order.units.len()) {
+                toggle(boss, live, &plan, &plan.order.units[at].id);
+            } else {
+                return notice(live, "an approved order is not trimmed. Stop it and plan again");
+            }
+        }
+        Action::Approve => {
+            if !waiting {
+                return notice(live, "nothing is waiting on you");
+            }
+            boss.order_open = false;
+            boss.order_cursor = 0;
+            boss.order_report = false;
+            return vec![Effect::ApproveOrder];
+        }
+        Action::Reject => {
+            if waiting {
+                boss.note = Some(Composer::default());
+            } else {
+                return notice(live, "only a waiting order goes back");
+            }
+        }
+        Action::MergeUnit => {
+            let Some(plan) = live.plan.as_ref() else { return notice(live, "no order has run in this shift") };
+            return match plan.order.units.get(boss.order_cursor) {
+                Some(_) if plan.mergeable().contains(&boss.order_cursor) => vec![Effect::MergeUnit(boss.order_cursor)],
+                Some(unit) => notice(live, format!("{}, {}. {}", unit.id, "not ready to come back", merge_word(plan.order.merge))),
+                None => notice(live, "no unit under the cursor"),
+            };
+        }
+        Action::ResumeSwarm => {
+            if live.plan.is_some() {
+                return vec![Effect::ResumeSwarm];
+            }
+            return notice(live, "no order has run in this shift");
+        }
+        Action::ToggleReport => boss.order_report = !boss.order_report,
+        Action::Close => boss.order_open = false,
+        _ => {}
+    }
+    vec![]
+}
+
+/// Drop a unit from a waiting order, with everything that waits on it. Or put
+/// it back, when nothing it needs is out.
+fn toggle(boss: &mut Boss, live: &mut Live, plan: &Plan, id: &str) {
+    if boss.order_out.iter().any(|out| out == id) {
+        let blocked = plan.order.units.iter().find(|unit| unit.id == id).and_then(|unit| unit.depends_on.iter().find(|dep| boss.order_out.iter().any(|out| out == dep.as_str())));
+        match blocked {
+            Some(dep) => {
+                live.notice = Some((format!("turn {dep} back on first. {} depends on it", id), Instant::now()));
+            }
+            None => {
+                boss.order_out.retain(|out| out != id);
+                // Anything that was out only because of this one comes back with it.
+                loop {
+                    let back: Vec<String> = plan
+                        .order
+                        .units
+                        .iter()
+                        .filter(|unit| boss.order_out.iter().any(|out| out == unit.id.as_str()) && unit.depends_on.iter().all(|dep| !boss.order_out.iter().any(|out| out == dep.as_str())))
+                        .map(|unit| unit.id.clone())
+                        .collect();
+                    if back.is_empty() {
+                        break;
+                    }
+                    boss.order_out.retain(|out| !back.contains(out));
+                }
+            }
+        }
+        return;
+    }
+    let mut gone = vec![id.to_string()];
+    loop {
+        let more: Vec<String> = plan.order.units.iter().filter(|unit| !gone.contains(&unit.id) && unit.depends_on.iter().any(|dep| gone.contains(dep))).map(|unit| unit.id.clone()).collect();
+        if more.is_empty() {
+            break;
+        }
+        gone.extend(more);
+    }
+    boss.order_out.extend(gone);
+}
+
+/// The clarity gate. Every question, with Kim's default beside it.
+fn clarity_view(boss: &mut Boss, live: &mut Live, key: Key) -> Vec<Effect> {
+    boss.pending.push(key);
+    let matched = boss.keymap.match_chord(Section::Clarity, &boss.pending);
+    boss.pending.clear();
+    let Match::Hit(chord) = matched else { return vec![] };
+    let Some(intake) = live.intake.clone() else {
+        boss.clarity_open = false;
+        return vec![];
+    };
+    let open = intake.open().len();
+    match chord.action {
+        Action::Down | Action::Up => {
+            boss.clarity_cursor = match chord.action {
+                Action::Down => (boss.clarity_cursor + 1).min(open.saturating_sub(1)),
+                _ => boss.clarity_cursor.saturating_sub(1),
+            };
+        }
+        // Every default, taken at once. The plan is written with no model call for the answers.
+        Action::AcceptDefaults => {
+            boss.clarity_open = false;
+            return vec![Effect::AnswerIntake { text: String::new() }];
+        }
+        // The questions drop into the draft. The boss answers after each colon and plans again.
+        Action::Reply => {
+            boss.clarity_open = false;
+            boss.mode = Mode::Insert;
+            boss.focus = Focus::Composer;
+            boss.composer.set(&intake.reply_template());
+            return vec![Effect::SaveDraft];
+        }
+        Action::Close => boss.clarity_open = false,
+        _ => {}
+    }
+    vec![]
 }
 
 /// The composer keys that are not text. Shared by the command line and prompts.
@@ -876,6 +1232,10 @@ pub(crate) const COMMANDS: &[(&str, &str)] = &[
     ("shifts", "open an earlier shift"),
     ("private", "open or close the private bookshelf books"),
     ("theme", "watch theme. :theme dracula"),
+    ("plan", "turn a brief into a work order. :plan, with the brief or with the draft"),
+    ("goal", "one objective, planned and run until its check passes. :goal do x"),
+    ("order", "the work order of this shift"),
+    ("settings", "settings and API keys"),
     ("help", "every command"),
 ];
 
@@ -941,6 +1301,25 @@ fn run_command(boss: &mut Boss, live: &mut Live, line: &str) -> Vec<Effect> {
             }
             boss.themes.1 = arg.to_string();
             return vec![Effect::ReloadTheme];
+        }
+        "plan" => {
+            let brief = if arg.is_empty() { boss.composer.take() } else { arg.to_string() };
+            if brief.trim().is_empty() {
+                return missing(live);
+            }
+            return vec![Effect::StartPlan { brief, goal: false }, Effect::SaveDraft];
+        }
+        "goal" => {
+            if arg.is_empty() {
+                return missing(live);
+            }
+            return vec![Effect::StartPlan { brief: arg.to_string(), goal: true }];
+        }
+        "order" => return open_order(boss, live),
+        "settings" => {
+            boss.settings_open = true;
+            boss.settings_cursor = 0;
+            boss.view = View::Desk;
         }
         // Every command is too many for a notice. They page like the hotkeys do.
         "help" => {
@@ -1428,8 +1807,8 @@ fn shared(boss: &mut Boss, live: &mut Live, vp: &Viewport, action: Action) -> Ve
             vec![]
         }
         Action::StopSwarm => {
-            if live.anyone_busy() {
-                vec![Effect::StopAll]
+            if live.anyone_busy() || live.plan.as_ref().is_some_and(|plan| plan.status == OrderStatus::Running) {
+                vec![Effect::StopAll, Effect::StopSwarm]
             } else {
                 notice(live, "nobody is running")
             }
@@ -1440,8 +1819,39 @@ fn shared(boss: &mut Boss, live: &mut Live, vp: &Viewport, action: Action) -> Ve
             boss.follow = true;
             vec![]
         }
-        Action::PauseAgent | Action::ResumeAgent => notice(live, "pause and resume arrive with the swarm"),
-        Action::WorkOrder => notice(live, "no work order in this shift yet"),
+        Action::Plan => {
+            // A brief with questions open is answered by the draft.
+            if let Some(intake) = live.intake.as_ref().filter(|intake| !intake.open().is_empty() && live.proposal.is_none()) {
+                let text = boss.composer.take();
+                if text.trim().is_empty() {
+                    return notice(live, format!("{} questions are open. Answer them in the draft, or take every default in the questions popup", intake.open().len()));
+                }
+                return vec![Effect::AnswerIntake { text }, Effect::SaveDraft];
+            }
+            let text = boss.composer.take();
+            if text.trim().is_empty() {
+                return notice(live, "nothing to plan. Type the brief first");
+            }
+            boss.follow = true;
+            vec![Effect::StartPlan { brief: text, goal: false }, Effect::SaveDraft]
+        }
+        Action::Clarity => {
+            if live.intake.as_ref().is_some_and(|intake| !intake.open().is_empty()) {
+                boss.clarity_open = true;
+                boss.clarity_cursor = 0;
+                boss.view = View::Desk;
+                vec![]
+            } else {
+                notice(live, "no questions are open")
+            }
+        }
+        Action::Settings => {
+            boss.settings_open = true;
+            boss.settings_cursor = 0;
+            boss.view = View::Desk;
+            vec![]
+        }
+        Action::WorkOrder => open_order(boss, live),
         Action::Search => {
             boss.prompt = Some(Composer::default());
             vec![]
@@ -1487,6 +1897,40 @@ fn shared(boss: &mut Boss, live: &mut Live, vp: &Viewport, action: Action) -> Ve
             vec![]
         }
         _ => vec![],
+    }
+}
+
+/// The work order of this shift, over the body. It opens on a key and never by itself.
+fn open_order(boss: &mut Boss, live: &mut Live) -> Vec<Effect> {
+    if live.proposal.is_none() && live.plan.is_none() {
+        return notice(live, "no work order in this shift yet");
+    }
+    boss.order_open = true;
+    boss.order_cursor = 0;
+    boss.order_report = false;
+    boss.view = View::Desk;
+    vec![]
+}
+
+impl Model {
+    /// A round of the goal ended and its check ran. The goal goes round again,
+    /// or it stops here.
+    pub fn goal_landed(&mut self, result: Option<(bool, String)>) -> Vec<Effect> {
+        let Some(mut goal) = self.live.goal.take() else {
+            return vec![];
+        };
+        let spent = self.live.plan.as_ref().map(Plan::spent).unwrap_or_default();
+        let output = result.as_ref().map(|(_, output)| output.as_str()).unwrap_or("");
+        let finished = goal.landed(spent, result.as_ref().map(|(ok, _)| *ok), output);
+        // The next event carries the goal back in, the same way a replay does.
+        if finished {
+            self.notice(format!("The goal is {}. {}", goal.status.word(), goal.note.clone().unwrap_or_default()));
+            vec![Effect::RecordGoal(goal)]
+        } else {
+            goal.round += 1;
+            self.notice(format!("Round {} did not pass the check. The goal is planned again, and the plan waits for you", goal.round - 1));
+            vec![Effect::NextRound { brief: goal.brief.clone(), goal }]
+        }
     }
 }
 

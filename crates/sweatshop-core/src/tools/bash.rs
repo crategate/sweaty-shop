@@ -46,7 +46,7 @@ impl Bash {
         or_return!(gate(ctx, "bash", verdict, &shown, &format!("$ {command}")).await);
         let cwd = match args["cwd"].as_str() {
             Some(dir) => or_return!(resolve(ctx, dir, false).await),
-            None => ctx.shop.root.clone(),
+            None => ctx.home.clone(),
         };
         if !cwd.is_dir() {
             return ToolOutput::error(format!("{} is not a directory.", args["cwd"].as_str().unwrap_or("")));

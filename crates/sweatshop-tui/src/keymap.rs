@@ -20,9 +20,10 @@ pub enum Section {
     Micromanage,
     Tray,
     Workorder,
+    Clarity,
 }
 
-const SECTIONS: &[Section] = &[Section::Normal, Section::Insert, Section::Catwalk, Section::Micromanage, Section::Tray, Section::Workorder];
+const SECTIONS: &[Section] = &[Section::Normal, Section::Insert, Section::Catwalk, Section::Micromanage, Section::Tray, Section::Workorder, Section::Clarity];
 
 impl Section {
     pub fn title(self) -> &'static str {
@@ -33,6 +34,7 @@ impl Section {
             Section::Micromanage => "MICROMANAGE",
             Section::Tray => "TRAY, sign-offs waiting",
             Section::Workorder => "WORK ORDER",
+            Section::Clarity => "CLARITY, questions from Kim",
         }
     }
 }
@@ -63,6 +65,14 @@ pub enum Action {
     ToggleFloor,
     StopAgent,
     WorkOrder,
+    Plan,
+    Clarity,
+    Settings,
+    MergeUnit,
+    ResumeSwarm,
+    ToggleReport,
+    AcceptDefaults,
+    Reply,
     Search,
     SearchNext,
     SearchPrev,
@@ -160,6 +170,14 @@ impl Action {
             "Close" => Close,
             "ToggleUnit" => ToggleUnit,
             "Reject" => Reject,
+            "Plan" => Plan,
+            "Clarity" => Clarity,
+            "Settings" => Settings,
+            "MergeUnit" => MergeUnit,
+            "ResumeSwarm" => ResumeSwarm,
+            "ToggleReport" => ToggleReport,
+            "AcceptDefaults" => AcceptDefaults,
+            "Reply" => Reply,
             "ToNormal" => ToNormal,
             "Newline" => Newline,
             "Indent" => Indent,
@@ -195,6 +213,7 @@ struct KeymapFile {
     micromanage: Vec<Binding>,
     tray: Vec<Binding>,
     workorder: Vec<Binding>,
+    clarity: Vec<Binding>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -242,6 +261,7 @@ impl Keymap {
             (Section::Micromanage, &file.micromanage),
             (Section::Tray, &file.tray),
             (Section::Workorder, &file.workorder),
+            (Section::Clarity, &file.clarity),
         ] {
             let mut chords = Vec::new();
             for binding in bindings {
@@ -318,6 +338,7 @@ fn merge(mut base: KeymapFile, user: KeymapFile) -> KeymapFile {
     one(&mut base.micromanage, user.micromanage);
     one(&mut base.tray, user.tray);
     one(&mut base.workorder, user.workorder);
+    one(&mut base.clarity, user.clarity);
     base
 }
 
@@ -361,7 +382,7 @@ mod tests {
     #[test]
     fn the_default_keymap_loads_and_chords_match() {
         let map = keymap();
-        assert_eq!(map.section(Section::Normal).iter().filter(|c| c.keys.len() > 1).count(), 9, "g g, y y, and the seven leader chords");
+        assert_eq!(map.section(Section::Normal).iter().filter(|c| c.keys.len() > 1).count(), 12, "g g, y y, and the ten leader chords");
         assert!(matches!(map.match_chord(Section::Normal, &[Key::Char(' ')]), Match::Pending(hints) if hints.iter().any(|(k, _)| k == "c")));
         assert!(matches!(map.match_chord(Section::Normal, &[Key::Char(' '), Key::Char('c')]), Match::Hit(c) if c.action == Action::Catwalk));
         assert!(matches!(map.match_chord(Section::Normal, &[Key::Char('g')]), Match::Pending(_)));

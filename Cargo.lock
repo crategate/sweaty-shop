@@ -2510,9 +2510,11 @@ name = "sweatshop"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "chrono",
  "clap",
  "crossterm",
  "ratatui",
+ "serde_json",
  "sweatshop-core",
  "sweatshop-tui",
  "tokio",
@@ -2547,6 +2549,7 @@ dependencies = [
  "tokio",
  "tokio-util",
  "toml",
+ "toml_edit",
  "tracing",
  "unicode-width",
 ]
@@ -2556,10 +2559,12 @@ name = "sweatshop-tui"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "chrono",
  "crossterm",
  "futures",
  "ratatui",
  "serde",
+ "serde_json",
  "similar",
  "sweatshop-core",
  "syntect",

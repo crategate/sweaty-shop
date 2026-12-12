@@ -43,7 +43,7 @@ impl ChatMessage {
             crate::event::Event::Assistant { reasoning, text, tool_calls, .. } => Some(ChatMessage {
                 role: "assistant".into(),
                 content: text.clone(),
-                reasoning_content: if tool_calls.is_empty() { None } else { Some(reasoning.clone()) },
+                reasoning_content: (!reasoning.is_empty()).then(|| reasoning.clone()),
                 tool_calls: if tool_calls.is_empty() { None } else { Some(tool_calls.clone()) },
                 tool_call_id: None,
                 name: None,

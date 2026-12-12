@@ -15,10 +15,16 @@ fn live() -> Live {
             staff: vec![("kim".into(), "Kim".into(), "Shop Foreman".into())],
             shifts: vec![("shift-1".into(), "earlier".into())],
             project: "demo".into(),
+            keys: Vec::new(),
+            settings: Vec::new(),
         },
         shift: "shift-now".into(),
         private: false,
         landed: None,
+        intake: None,
+        proposal: None,
+        plan: None,
+        goal: None,
     }
 }
 
@@ -370,7 +376,7 @@ fn a_message_shows_without_its_riding_sections_and_a_replay_adds_nothing() {
     assert_eq!(display("fix the bug\n\n## Project index\n\nrules\n\n## From the Bookshelf, may be stale\n\nx"), "fix the bug");
     assert_eq!(display("plain"), "plain");
     let mut m = model();
-    let event = Event::User { id: "u1".into(), agent: AgentId::from("c-001"), text: "again".into() };
+    let event = Event::User { id: "u1".into(), agent: AgentId::from("c-001"), text: "again".into(), shown: None };
     m.reduce(&event, Instant::now());
     m.reduce(&event, Instant::now());
     assert_eq!(m.live.threads[0].blocks.len(), 1);
@@ -414,4 +420,252 @@ fn scrolling_leaves_follow_and_comes_back() {
     assert!(m.press(Input::Key(Key::Char('g')), Instant::now()).is_empty(), "g g waits for its second key");
     press(&mut m, Key::Char('g'));
     assert_eq!(m.boss.offset, 0);
+}
+
+// ---- the second stage. Orders, questions, and the settings ----
+
+use sweatshop_core::budget::Card;
+use sweatshop_core::kim::{Goal, GoalStatus, Intake, Proposal, Question};
+use sweatshop_core::router::Pick;
+use sweatshop_core::workorder::{Ceiling, Check, Merge, Priced, Plan, Size, Stage, Status, WorkOrder};
+
+fn order_units() -> Vec<sweatshop_core::workorder::Unit> {
+    [("a", vec![]), ("b", vec!["a"]), ("c", vec![])]
+        .into_iter()
+        .map(|(id, deps)| sweatshop_core::workorder::Unit {
+            id: id.into(),
+            title: format!("Do {id}"),
+            outcome: format!("{id} works"),
+            check: Check::Command { argv: vec!["cargo".into(), "test".into()], cwd: ".".into() },
+            files: vec![format!("src/{id}.rs")],
+            depends_on: deps.into_iter().map(str::to_string).collect(),
+            kind: "code".into(),
+            size: Size::M,
+            persona: 0.0,
+            lead: "kim".into(),
+            polish: false,
+            sensitive: false,
+        })
+        .collect()
+}
+
+fn proposal() -> Proposal {
+    let order = WorkOrder { goal: "Ship the parser".into(), units: order_units(), ceiling: Ceiling { credits: 30.0, usd: 0.0, turns: 72, minutes: 60 }, merge: Merge::Ask, risks: vec!["A cycle in the grammar".into()] };
+    let mut plan = Plan::new(order, Status::Waiting);
+    let lines: Vec<Priced> = plan
+        .order
+        .units
+        .iter()
+        .map(|unit| Priced { unit: unit.id.clone(), stage: Stage::Work, who: String::new(), pick: Pick { model: "glm-5.4".into(), effort: "high".into(), pass: 0.9, usage: Default::default(), charge: Charge::credits(5.0), flags: vec![] } })
+        .collect();
+    plan.price_from(&lines);
+    Proposal {
+        brief: "Build a parser".into(),
+        intake: Intake { goal: "Ship the parser".into(), ..Default::default() },
+        plan,
+        lines,
+        card: Card { credits: 15.0, usd: 0.0, per_model: vec![], windows: vec![], night_credits: 7.5, pauses: vec![] },
+    }
+}
+
+/// A chord, key after key.
+fn chord(model: &mut Model, keys: &[Key]) -> Vec<Effect> {
+    keys.iter().flat_map(|key| press(model, *key)).collect()
+}
+
+fn json(value: &impl serde::Serialize) -> serde_json::Value {
+    serde_json::to_value(value).unwrap()
+}
+
+#[test]
+fn a_priced_order_opens_on_a_key_trim_cascades_and_approves() {
+    let mut m = model();
+    let now = Instant::now();
+    m.reduce(&Event::WorkOrder { json: json(&proposal()) }, now);
+    assert!(m.live.proposal.is_some() && m.live.plan.is_none());
+    assert!(!m.boss.order_open, "it never opens by itself");
+    chord(&mut m, &[Key::Char(' '), Key::Char('g')]);
+    assert!(m.boss.order_open && m.boss.view == View::Desk);
+    // Dropping a drops everything that waits on it. c stands alone.
+    chord(&mut m, &[Key::Char(' ')]);
+    assert_eq!(m.boss.order_out, vec!["a".to_string(), "b".to_string()], "b waits on a. {:?}", m.boss.order_out);
+    chord(&mut m, &[Key::Char('j')]);
+    assert_eq!(m.boss.order_cursor, 1);
+    // b cannot come back while a is out.
+    chord(&mut m, &[Key::Char(' ')]);
+    assert!(m.boss.order_out.contains(&"b".to_string()) && m.live.notice.is_some(), "a depends on a. {:?}", m.live.notice);
+    chord(&mut m, &[Key::Char('k'), Key::Char(' ')]);
+    assert!(m.boss.order_out.is_empty(), "a comes back first. {:?}", m.boss.order_out);
+    assert_eq!(chord(&mut m, &[Key::Char('a')]), vec![Effect::ApproveOrder]);
+    assert!(!m.boss.order_open && m.live.proposal.is_some(), "the runtime takes the proposal");
+    // A running order is not trimmed.
+    chord(&mut m, &[Key::Char(' '), Key::Char('g')]);
+    m.live.proposal = None;
+    m.live.plan = Some(proposal().plan);
+    chord(&mut m, &[Key::Char(' ')]);
+    assert!(m.boss.order_out.is_empty() && m.live.notice.as_ref().is_some_and(|(text, _)| text.contains("not trimmed")));
+    assert_eq!(chord(&mut m, &[Key::Char('r')]), vec![], "a running order does not go back");
+    assert_eq!(chord(&mut m, &[Key::Char('R')]), vec![Effect::ResumeSwarm]);
+    // A unit that passed nothing is not ready to come back.
+    chord(&mut m, &[Key::Char('m')]);
+    assert!(m.live.notice.as_ref().is_some_and(|(text, _)| text.contains("not ready")), "{:?}", m.live.notice);
+    chord(&mut m, &[Key::Esc]);
+    assert!(!m.boss.order_open);
+}
+
+#[test]
+fn a_plan_goes_back_with_a_note_typed_on_the_status_row() {
+    let mut m = model();
+    m.reduce(&Event::WorkOrder { json: json(&proposal()) }, Instant::now());
+    chord(&mut m, &[Key::Char(' '), Key::Char('g'), Key::Char('r')]);
+    assert!(m.boss.note.is_some() && m.boss.order_open);
+    // Every key while the note is open is the note's. None of them touches the draft or the mode.
+    chord(&mut m, &[Key::Char('i'), Key::Char(' '), Key::Char('p')]);
+    assert_eq!(m.boss.note.as_ref().map(|note| note.text.clone()).as_deref(), Some("i p"));
+    assert!(m.boss.composer.is_empty() && m.boss.mode == Mode::Normal && m.boss.order_open);
+    assert_eq!(chord(&mut m, &[Key::Enter]), vec![Effect::RejectOrder { note: "i p".into() }]);
+    assert!(m.boss.note.is_none());
+    chord(&mut m, &[Key::Char('r'), Key::Esc]);
+    assert!(m.boss.note.is_none(), "Esc drops the note");
+}
+
+fn asked() -> Intake {
+    Intake {
+        goal: "Ship the parser".into(),
+        open_questions: vec![Question { id: "q1".into(), ask: "Which grammar?".into(), default: "EBNF".into(), answer: None }, Question { id: "q2".into(), ask: "Who reads it?".into(), default: "The CLI only".into(), answer: None }],
+        ..Default::default()
+    }
+}
+
+#[test]
+fn questions_wait_for_the_boss_and_take_his_answers_or_every_default() {
+    let mut m = model();
+    let now = Instant::now();
+    m.reduce(&Event::Intake { json: json(&asked()) }, now);
+    assert!(!m.boss.clarity_open, "the questions never open the popup by themselves");
+    chord(&mut m, &[Key::Char(' '), Key::Char('q')]);
+    assert!(m.boss.clarity_open);
+    chord(&mut m, &[Key::Char('j')]);
+    assert_eq!(m.boss.clarity_cursor, 1);
+    assert_eq!(chord(&mut m, &[Key::Char('a')]), vec![Effect::AnswerIntake { text: String::new() }], "every default, with no model call for the answers");
+    assert!(!m.boss.clarity_open);
+    // Or the questions drop into the draft, and the boss answers after each colon.
+    chord(&mut m, &[Key::Char(' '), Key::Char('q'), Key::Char('r')]);
+    assert_eq!(m.boss.composer.text, "q1: \nq2: \n");
+    assert!(m.boss.mode == Mode::Insert && !m.boss.clarity_open);
+    m.boss.composer.set("q1: PEG\nq2: \n");
+    chord(&mut m, &[Key::Esc]);
+    assert_eq!(m.boss.mode, Mode::Normal);
+    let effects = chord(&mut m, &[Key::Char(' '), Key::Char('p')]);
+    assert_eq!(effects, vec![Effect::AnswerIntake { text: "q1: PEG\nq2: \n".into() }, Effect::SaveDraft], "a draft with questions open is an answer");
+    assert!(m.boss.composer.is_empty());
+    // The runtime publishes the answered intake. With nothing open, the draft is a brief.
+    let answered = sweatshop_core::kim::parse_reply("q1: PEG\nq2: the CLI\n", &asked()).unwrap();
+    m.reduce(&Event::Intake { json: json(&answered) }, Instant::now());
+    let effects = chord(&mut m, &[Key::Char(' '), Key::Char('p')]);
+    assert!(effects.is_empty(), "nothing to plan is a notice and nothing else. {effects:?}");
+    assert!(m.live.notice.as_ref().is_some_and(|(text, _)| text.contains("nothing to plan")));
+    m.boss.composer.set("Build a parser");
+    assert_eq!(chord(&mut m, &[Key::Char(' '), Key::Char('p')]), vec![Effect::StartPlan { brief: "Build a parser".into(), goal: false }, Effect::SaveDraft]);
+}
+
+#[test]
+fn a_key_typed_in_settings_is_never_echoed_and_never_reaches_the_draft() {
+    let mut m = model();
+    m.live.info.keys = vec![KeyRow { label: "DeepSeek".into(), env: "DEEPSEEK_API_KEY".into(), source: Default::default() }];
+    m.live.info.settings = vec![SettingRow { key: "shop.max_parallel".into(), name: "max_parallel".into(), value: "4".into(), what: "contractors at once".into() }];
+    assert_eq!(chord(&mut m, &[Key::Char(' '), Key::Char(',')]).len(), 0);
+    assert!(m.boss.settings_open && m.boss.mode == Mode::Normal);
+    chord(&mut m, &[Key::Enter]);
+    assert!(m.boss.settings_edit.as_ref().is_some_and(|entry| entry.key && entry.name == "DEEPSEEK_API_KEY"));
+    // While a key is being typed, every key belongs to the box. Not one of them is a command.
+    let secret: Vec<Key> = "sk-live-1234567890".chars().map(Key::Char).collect();
+    for key in &secret {
+        m.press(Input::Key(*key), Instant::now());
+    }
+    assert_eq!(m.boss.settings_edit.as_ref().map(|entry| entry.buffer.text.clone()).as_deref(), Some("sk-live-1234567890"));
+    assert!(m.boss.composer.is_empty(), "the draft never holds a key");
+    assert_eq!(m.boss.mode, Mode::Normal);
+    assert!(m.boss.command_history.is_empty() && m.live.threads[0].blocks.is_empty(), "no block, no command, no history holds it");
+    assert_eq!(chord(&mut m, &[Key::Enter]), vec![Effect::SetKey { name: "DEEPSEEK_API_KEY".into(), value: "sk-live-1234567890".into() }]);
+    assert!(m.boss.settings_edit.is_none() && m.boss.composer.is_empty());
+    // A blank key clears it. Esc drops whatever was typed.
+    chord(&mut m, &[Key::Enter, Key::Esc]);
+    assert!(m.boss.settings_edit.is_none());
+    chord(&mut m, &[Key::Enter]);
+    "sk-nope".chars().for_each(|c| {
+        m.press(Input::Key(Key::Char(c)), Instant::now());
+    });
+    chord(&mut m, &[Key::Esc]);
+    assert!(m.boss.settings_edit.is_none() && m.boss.composer.is_empty());
+    // A setting starts from its current value.
+    chord(&mut m, &[Key::Char('j'), Key::Enter]);
+    assert!(m.boss.settings_edit.as_ref().is_some_and(|entry| !entry.key && entry.name == "shop.max_parallel" && entry.buffer.text == "4"));
+    chord(&mut m, &[Key::Backspace, Key::Char('9'), Key::Enter]);
+    assert!(m.boss.settings_open, "the popup stays for the next change");
+    chord(&mut m, &[Key::Esc]);
+    assert!(!m.boss.settings_open);
+}
+
+#[test]
+fn a_setting_comes_back_as_an_effect_and_nothing_else_moves() {
+    let mut m = model();
+    m.live.info.settings = vec![SettingRow { key: "cheatsheet.mode".into(), name: "mode".into(), value: "window".into(), what: "".into() }];
+    chord(&mut m, &[Key::Char(' '), Key::Char(','), Key::Enter]);
+    m.boss.settings_edit.as_mut().unwrap().buffer.set("popup");
+    assert_eq!(chord(&mut m, &[Key::Enter]), vec![Effect::SetSetting { key: "cheatsheet.mode".into(), value: "popup".into() }]);
+    // In INSERT, the chord is text and the popup stays shut.
+    let mut m = model();
+    chord(&mut m, &[Key::Char('i')]);
+    chord(&mut m, &[Key::Char(' '), Key::Char(',')]);
+    assert_eq!(m.boss.composer.text, " ,");
+    assert!(!m.boss.settings_open && m.boss.mode == Mode::Insert);
+}
+
+#[test]
+fn the_goal_goes_round_until_its_check_passes() {
+    let mut m = model();
+    let mut goal = Goal::new("Ship the parser");
+    goal.round = 1;
+    goal.check = Some(Check::Command { argv: vec!["cargo".into(), "test".into()], cwd: ".".into() });
+    m.live.goal = Some(goal);
+    let mut ran = proposal();
+    ran.plan.status = Status::Done;
+    m.live.plan = Some(ran.plan);
+    let effects = m.goal_landed(Some((false, "3 tests failed".into())));
+    assert!(matches!(effects.as_slice(), [Effect::NextRound { goal, .. }] if goal.round == 2 && goal.status == GoalStatus::Checking));
+    assert!(m.live.goal.is_none(), "the next event carries it back in");
+    assert!(m.live.notice.as_ref().is_some_and(|(text, _)| text.contains("did not pass")));
+    m.live.goal = Some(Goal::new("x"));
+    let effects = m.goal_landed(Some((true, String::new())));
+    assert!(matches!(effects.as_slice(), [Effect::RecordGoal(goal)] if goal.status == GoalStatus::Done));
+    let effects = m.goal_landed(None);
+    assert!(effects.is_empty() && m.live.goal.is_none(), "no goal, nothing to land");
+}
+
+#[test]
+fn snapshots_reduce_into_the_live_half_and_never_touch_the_boss() {
+    let mut m = model();
+    m.boss.mode = Mode::Insert;
+    m.boss.composer.insert("half typed");
+    let before_cursor = m.boss.cursor;
+    let now = Instant::now();
+    m.reduce(&Event::Intake { json: json(&asked()) }, now);
+    m.reduce(&Event::WorkOrder { json: json(&proposal()) }, now);
+    assert!(m.live.intake.is_some() && m.live.proposal.is_some());
+    let mut running = proposal();
+    running.plan.status = Status::Running;
+    m.reduce(&Event::WorkOrder { json: json(&running.plan) }, now);
+    assert!(m.live.plan.is_some() && m.live.proposal.is_none(), "a running order leaves nothing waiting");
+    // A proposal that is already running is a plan, and not a thing waiting.
+    m.live.proposal = Some(proposal());
+    m.reduce(&Event::WorkOrder { json: json(&running) }, now);
+    assert!(m.live.plan.is_some() && m.live.proposal.is_none());
+    assert_eq!(m.live.plan.as_ref().unwrap().estimated.credits, 15.0, "the order carries its estimate through a snapshot");
+    m.reduce(&Event::WorkOrder { json: serde_json::json!({"nonsense": true}) }, now);
+    assert!(m.live.plan.is_some(), "a snapshot nobody can read changes nothing");
+    m.reduce(&Event::Goal { json: json(&Goal::new("Ship it")) }, now);
+    assert_eq!(m.live.goal.as_ref().map(|goal| goal.objective.as_str()), Some("Ship it"));
+    assert_eq!(m.boss.composer.text, "half typed");
+    assert!(m.boss.mode == Mode::Insert && !m.boss.order_open && !m.boss.clarity_open && m.boss.cursor == before_cursor);
 }

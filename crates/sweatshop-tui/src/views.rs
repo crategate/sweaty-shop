@@ -329,7 +329,7 @@ pub(crate) fn fill(frame: &mut Frame, area: Rect, t: &Theme) {
 /// taller than the room. Returns the box, borders included.
 pub(crate) fn boxed(frame: &mut Frame, room: Rect, want: (u16, u16), t: &Theme, top: Line<'static>, bottom: Option<Line<'static>>) -> Rect {
     let width = want.0.clamp(8, room.width.saturating_sub(2).max(8));
-    let height = want.1.clamp(3, room.height.saturating_sub(1).max(3));
+    let height = want.1.clamp(3, room.height.max(3));
     let area = Rect::new(room.x + 1, room.bottom().saturating_sub(height), width, height);
     frame.render_widget(Clear, area);
     let block = Panel::bordered()
@@ -386,7 +386,7 @@ pub fn desk(frame: &mut Frame, model: &mut Model, t: &Theme, now: Instant) {
     shop_floor(frame, floor_rect, boss, live, t, now);
     composer_box(frame, composer_rect, draft, boss, live, t);
     status(frame, status_rect, boss, live, t);
-    overlays(frame, transcript_rect, boss, live, t, now);
+    overlays(frame, transcript_rect, body, boss, live, t, now);
 }
 
 fn floor_rect(body: Rect, open: bool, cols: u16) -> (Rect, Rect) {
@@ -561,6 +561,8 @@ fn hello(boss: &Boss, live: &Live, t: &Theme) -> Vec<Line<'static>> {
         Line::from(vec![key(Action::Insert), text("write a brief")]),
         Line::from(vec![key(Action::Send), text("send it. Esc leaves insert first")]),
         Line::from(vec![key(Action::Command), text("commands. :agent kim talks to the foreman")]),
+        Line::from(vec![key(Action::Plan), text("turn the draft into a work order")]),
+        Line::from(vec![key(Action::Settings), text("settings and API keys")]),
         Line::from(vec![key(Action::Catwalk), text("every agent live")]),
         Line::from(vec![key(Action::Cheatsheet), text("every key")]),
     ]
@@ -927,6 +929,13 @@ pub(crate) fn status(frame: &mut Frame, rect: Rect, boss: &Boss, live: &Live, t:
     if rect.width == 0 {
         return;
     }
+    // A key being typed owns the row, and it is never echoed.
+    if let Some(entry) = &boss.settings_edit {
+        return crate::popups::hidden_editor(frame, rect, &entry.name, t);
+    }
+    if let Some(note) = &boss.note {
+        return line_editor(frame, rect, "note ", &note.text, note.cursor, t);
+    }
     // A prompt owns the row while it is open.
     if let Some(prompt) = &boss.prompt {
         return line_editor(frame, rect, "/", &prompt.text, prompt.cursor, t);
@@ -963,6 +972,20 @@ pub(crate) fn status(frame: &mut Frame, rect: Rect, boss: &Boss, live: &Live, t:
     if !live.tray.is_empty() {
         right.push(Span::styled(format!(" {} waiting ", live.tray.len()), fg(t.warn).add_modifier(Modifier::BOLD)));
     }
+    if let Some(proposal) = &live.proposal {
+        right.push(Span::styled(format!(" order waiting {} ", money(sweatshop_core::event::Charge::credits(proposal.card.credits))), fg(t.warn).add_modifier(Modifier::BOLD)));
+    }
+    if live.proposal.is_none() && live.intake.as_ref().is_some_and(|intake| !intake.open().is_empty()) {
+        right.push(Span::styled(" questions ", fg(t.warn).add_modifier(Modifier::BOLD)));
+    }
+    if let Some(plan) = live.plan.as_ref().filter(|plan| plan.status == sweatshop_core::workorder::Status::Running) {
+        let counts = plan.counts();
+        let done = counts[4] + counts[7];
+        right.push(Span::styled(format!(" order {} of {} ", done, plan.order.units.len()), fg(t.running)));
+    }
+    if let Some(goal) = &live.goal {
+        right.push(Span::styled(format!(" goal {} round {} ", goal.status.word(), goal.round), fg(t.emphasis)));
+    }
     if boss.frozen.is_some() {
         right.push(Span::styled(" frozen ", fg(t.warn)));
     }
@@ -979,7 +1002,9 @@ pub(crate) fn status(frame: &mut Frame, rect: Rect, boss: &Boss, live: &Live, t:
 
 // ---- what floats over the transcript ----
 
-fn overlays(frame: &mut Frame, rect: Rect, boss: &Boss, live: &Live, t: &Theme, now: Instant) {
+/// `rect` is the transcript and `room` is the whole body above the composer.
+/// Everything here stays inside one of the two. The composer is never touched.
+fn overlays(frame: &mut Frame, rect: Rect, room: Rect, boss: &Boss, live: &Live, t: &Theme, now: Instant) {
     if rect.width < 10 || rect.height < 3 {
         return;
     }
@@ -1011,8 +1036,19 @@ fn overlays(frame: &mut Frame, rect: Rect, boss: &Boss, live: &Live, t: &Theme, 
     if boss.picker.is_some() {
         picker(frame, rect, boss, t);
     }
+    // The sheet pages, so it takes the whole body. The floor waits underneath.
     if boss.sheet_open {
-        sheet_popup(frame, rect, boss, t);
+        sheet_popup(frame, room, boss, t);
+    }
+    // Each of these opened on a key. None of them reaches the composer.
+    if boss.order_open {
+        crate::popups::order(frame, room, boss, live, t);
+    }
+    if boss.clarity_open {
+        crate::popups::clarity(frame, room, boss, live, t);
+    }
+    if boss.settings_open {
+        crate::popups::settings(frame, room, boss, live, t);
     }
 }
 
@@ -1171,13 +1207,14 @@ fn sheet_popup(frame: &mut Frame, rect: Rect, boss: &Boss, t: &Theme) {
         Sheet::Hotkeys => (" Sweaty Shop hotkeys ", cheatsheet(&boss.keymap)),
         Sheet::Commands => (" Commands ", commands_text()),
     };
-    let lines: Vec<&str> = text.lines().collect();
-    let area = boxed(frame, rect, (rect.width.saturating_sub(2), rect.height.saturating_sub(1)), t, Line::styled(title, fg(t.heading)), None);
+    // The title already says what it is. The text starts at its first section.
+    let lines: Vec<&str> = text.lines().skip(2).collect();
+    let area = boxed(frame, rect, (rect.width, rect.height), t, Line::styled(title, fg(t.heading)), None);
     let inner = inside(area);
     if inner.width < 8 || inner.height < 2 {
         return;
     }
-    const COLUMN: usize = 62;
+    const COLUMN: usize = 58;
     let columns = (inner.width as usize / COLUMN).max(1);
     // One row at the bottom says which page this is.
     let rows = inner.height.saturating_sub(1) as usize;
@@ -1217,7 +1254,7 @@ mod tests {
         let keymap = Keymap::load(&paths).unwrap();
         std::mem::forget(dir);
         let now = Instant::now();
-        let mut live = Live { threads: vec![], tray: Vec::new(), notice: None, info: Default::default(), shift: "shift-18f3a2b4c9d1e-03".into(), private: false, landed: None };
+        let mut live = Live { threads: vec![], tray: Vec::new(), notice: None, info: Default::default(), shift: "shift-18f3a2b4c9d1e-03".into(), private: false, landed: None, intake: None, proposal: None, plan: None, goal: None };
         live.info.project = "demo".into();
         Model::new(keymap, live, now, "solarized-light", "solarized-dark")
     }
@@ -1370,6 +1407,140 @@ mod tests {
         assert!(contains("abc", ""));
         assert_eq!(count(12_345), "12.3k");
         assert_eq!(clock(Duration::from_secs(3725)), "1:02:05");
+    }
+
+    /// A waiting order with two units and one card.
+    fn order() -> (sweatshop_core::kim::Proposal, sweatshop_core::workorder::Plan) {
+        use sweatshop_core::workorder::{Ceiling, Check, Merge, Priced, Plan, Stage, Status, WorkOrder};
+        use sweatshop_core::router::Pick;
+        let units: Vec<sweatshop_core::workorder::Unit> = ["a", "b"]
+            .into_iter()
+            .map(|id| sweatshop_core::workorder::Unit {
+                id: id.into(),
+                title: format!("Write {id}.rs"),
+                outcome: "It parses".into(),
+                check: if id == "a" { Check::Command { argv: vec!["cargo".into(), "test".into()], cwd: ".".into() } } else { Check::Judge { criterion: "It reads well".into() } },
+                files: vec![],
+                depends_on: vec![],
+                kind: "code".into(),
+                size: sweatshop_core::workorder::Size::M,
+                persona: 0.0,
+                lead: "kim".into(),
+                polish: false,
+                sensitive: false,
+            })
+            .collect();
+        let order = WorkOrder { goal: "Ship the parser".into(), units, ceiling: Ceiling { credits: 30.0, usd: 0.0, turns: 72, minutes: 60 }, merge: Merge::Ask, risks: vec!["A cycle in the grammar".into()] };
+        let lines: Vec<Priced> = order.units.iter().map(|unit| Priced { unit: unit.id.clone(), stage: Stage::Work, who: String::new(), pick: Pick { model: "glm-5.4".into(), effort: "high".into(), pass: 0.9, usage: Default::default(), charge: sweatshop_core::event::Charge::credits(7.5), flags: vec![] } }).collect();
+        let mut plan = Plan::new(order, Status::Waiting);
+        plan.price_from(&lines);
+        let windows = vec![sweatshop_core::budget::Windows { provider: "zai".into(), five_hour: sweatshop_core::budget::Window { used: 0.0, quota: 12_000.0, frees: None }, weekly: None }];
+        let proposal = sweatshop_core::kim::Proposal {
+            brief: "Build a parser".into(),
+            intake: sweatshop_core::kim::Intake { goal: "Ship the parser".into(), ..Default::default() },
+            plan: plan.clone(),
+            lines,
+            card: sweatshop_core::budget::Card { credits: 15.0, usd: 0.0, per_model: vec![], windows, night_credits: 7.5, pauses: vec!["b".into()] },
+        };
+        (proposal, plan)
+    }
+
+    fn sheet(rows: &[String]) -> String {
+        rows.join("\n")
+    }
+
+    #[test]
+    fn a_waiting_order_shows_its_card_its_units_and_what_it_waits_on() {
+        use sweatshop_core::event::Event;
+        let mut model = model();
+        let (proposal, _) = order();
+        model.reduce(&Event::WorkOrder { json: serde_json::to_value(&proposal).unwrap() }, Instant::now());
+        let rows = draw(&mut model, 120, 24);
+        assert!(!sheet(&rows).contains("Work order, waiting"), "it never opens by itself");
+        assert!(rows[23].contains("order waiting 15.000"), "the status line says something waits. {:?}", rows[23]);
+        model.boss.order_open = true;
+        let rows = draw(&mut model, 120, 24);
+        let page = sheet(&rows);
+        for needle in ["Work order, waiting on you", "Ship the parser", "Estimate   15.000 credits", "0.1% of 5 hours", "Night shift 7.500 credits", "Ceiling    30 credits, 72 turns, 60 minutes", "risk  A cycle in the grammar", "Waits for a window  b", "a", "Write a.rs", "glm-5.4", "7.500 credits", "cargo test", "It reads well"] {
+            assert!(page.contains(needle), "{needle}. {page}");
+        }
+        assert!(page.contains("a approve") && page.contains("Esc close") && !rows[1].contains("││"), "the footer's keys come from the keymap, and the box has one right edge. {:?}", rows[1]);
+        assert!(composer_and_status_are_intact(&rows), "{rows:#?}");
+        // The cursor row is the whole row's background.
+        assert!(model.boss.order_cursor == 0);
+    }
+
+    #[test]
+    fn a_running_order_shows_who_is_on_what_and_how_far_along_it_is() {
+        use sweatshop_core::workorder::{State, Status};
+        let mut model = model();
+        let (_, mut plan) = order();
+        plan.status = Status::Running;
+        plan.report = Some("Ship the parser\n\nmerged  a  Write a.rs\n".into());
+        plan.progress[0].state = State::Merged;
+        plan.progress[0].contractor = Some("c-002".into());
+        plan.progress[0].model = Some("glm-5.4".into());
+        plan.progress[0].effort = Some("high".into());
+        plan.progress[0].spent = sweatshop_core::event::Charge::credits(6.25);
+        plan.progress[0].cleared = vec![sweatshop_core::workorder::Stage::Work, sweatshop_core::workorder::Stage::Lead];
+        plan.progress[1].state = State::Failed;
+        plan.progress[1].note = Some("The check failed. Exit was not 0.\n3 tests failed".into());
+        model.live.plan = Some(plan);
+        model.boss.order_open = true;
+        let rows = draw(&mut model, 120, 24);
+        let page = sheet(&rows);
+        for needle in ["Work order", "running", "spent of an estimated 15.000", "merge is ask", "Write a.rs", "C-002", "6.250 credits of 7.500 credits", "work ok", "Write b.rs", "check failed", "The check failed"] {
+            assert!(page.contains(needle), "{needle}. {page}");
+        }
+        assert!(page.contains("m merge") && page.contains("start again"), "{page}");
+        assert!(composer_and_status_are_intact(&rows), "{rows:#?}");
+        model.boss.order_report = true;
+        let rows = draw(&mut model, 120, 24);
+        assert!(sheet(&rows).contains("Write a.rs") && sheet(&rows).contains("merged"), "the report replaces the units. {}", sheet(&rows));
+    }
+
+    #[test]
+    fn the_clarity_gate_lists_each_question_with_its_default() {
+        use sweatshop_core::event::Event;
+        let mut model = model();
+        let intake = sweatshop_core::kim::Intake {
+            goal: "Ship the parser".into(),
+            open_questions: vec![sweatshop_core::kim::Question { id: "q1".into(), ask: "Which grammar?".into(), default: "EBNF".into(), answer: None }, sweatshop_core::kim::Question { id: "q2".into(), ask: "Who reads it?".into(), default: "The CLI only".into(), answer: None }],
+            ..Default::default()
+        };
+        model.reduce(&Event::Intake { json: serde_json::to_value(&intake).unwrap() }, Instant::now());
+        assert!(draw(&mut model, 120, 24)[23].contains("questions"), "the status line says questions are open");
+        model.boss.clarity_open = true;
+        let rows = draw(&mut model, 120, 24);
+        let page = sheet(&rows);
+        for needle in ["Clarity gate", "Which grammar?", "default  EBNF", "Who reads it?", "a every default", "r answer in the draft"] {
+            assert!(page.contains(needle), "{needle}. {page}");
+        }
+        assert!(composer_and_status_are_intact(&rows), "{rows:#?}");
+    }
+
+    #[test]
+    fn the_settings_list_keys_and_never_show_one() {
+        use sweatshop_core::secrets::Source;
+        let mut model = model();
+        model.live.info.keys = vec![
+            crate::model::KeyRow { label: "DeepSeek API Platform".into(), env: "DEEPSEEK_API_KEY".into(), source: Source::File },
+            crate::model::KeyRow { label: "Kimi".into(), env: "MOONSHOT_API_KEY".into(), source: Source::Missing },
+        ];
+        model.live.info.settings = vec![crate::model::SettingRow { key: "shop.max_parallel".into(), name: "max_parallel".into(), value: "4".into(), what: "contractors running at once".into() }];
+        model.boss.settings_open = true;
+        let rows = draw(&mut model, 120, 24);
+        let page = sheet(&rows);
+        for needle in ["Settings", "Keys", "DeepSeek API Platform", "DEEPSEEK_API_KEY", "set, in the key file", "MOONSHOT_API_KEY", "missing", "Shop", "max_parallel", "Enter change"] {
+            assert!(page.contains(needle), "{needle}. {page}");
+        }
+        // A key being typed is stars on the status row and nowhere else.
+        model.boss.settings_edit = Some(crate::model::EditBox { name: "DEEPSEEK_API_KEY".into(), key: true, buffer: crate::composer::Composer::load("sk-live-secret-42") });
+        let rows = draw(&mut model, 120, 24);
+        let page = sheet(&rows);
+        assert!(!page.contains("sk-live") && !page.contains("secret-42"), "{page}");
+        assert!(rows[23].contains("DEEPSEEK_API_KEY  ********"), "{:?}", rows[23]);
+        assert!(page.contains("never shown, logged, or saved in a shift"), "{page}");
     }
 
     #[test]

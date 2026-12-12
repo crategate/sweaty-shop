@@ -36,6 +36,17 @@ Published prices per million tokens for `kimi-k3.1-pro` are input 2.00, cached 0
 
 A Kimi Code membership key is a different product. It meters by request weight and publishes no quota numbers. [shelf: harness/providers/kimi-code]
 
+## DeepSeek, pay as you go
+
+`DEEPSEEK_API_KEY`, and the balance at `https://api.deepseek.com/user/balance`. Prices per million tokens at peak, from the vendor, 2026-12-12. Off peak is half. The peak is 01:00 to 04:00 and 06:00 to 10:00 UTC, Monday to Friday.
+
+| Model | Input | Cached | Output |
+| --- | --- | --- | --- |
+| `deepseek-flash` | 0.30 | 0.006 | 1.20 |
+| `deepseek-v4-pro` | 1.32 | 0.044 | 3.96 |
+
+Both think by default and take tool calls. With tools on the reasoning of every earlier assistant turn goes back in the next request, so each carries `reasoning_every_turn`. Both pinged live on 2026-12-12.
+
 ## Estimates
 
 A unit's size class gives token estimates. The ledger replaces them with the real average per kind once there is history.
@@ -66,8 +77,20 @@ Worked example. 60 units at 25K input, 5K cached, 1.5K output on GLM-5.4 is 867 
 
 `~/.local/share/sweatshop/usage.jsonl`. One line per model call with its usage, charge, provider, and time. The rolling windows are computed from it. It is a local count. Where a provider publishes a quota or balance endpoint, read that instead.
 
+## What a run really costs
+
+Measured on three live orders, 2026-12-12, a Saturday at the off peak price.
+
+| Model | Role | Turns a run | Credits a run | Credits a turn |
+| --- | --- | --- | --- | --- |
+| GLM-5.3-Flash, high | contractor | 5.5 | 1.70 | 0.31 |
+| GLM-5.4, high | Kim | 2.5 | 5.35 | 2.14 |
+| GLM-5.4, high | reviewer | 6.1 | 13.05 | 2.13 |
+
+GLM-5.4 costs seven times Flash a turn, because it reasons in output tokens. The size table in `router.toml` and `output_factor` in `models.toml` are set from these numbers, and a router test holds them to it. A gate review on GLM-5.4 cost more than the work it reviewed, so the lead gate is a first pass review now and Flash takes it. Peter and Vex keep their own kinds and floors.
+
 ## Ceilings
 
-- Per unit. `max_turns`, default 12, and a charge cap at 150 percent of the estimate. Overrun raises a flag.
+- Per unit. `max_turns`, default 12, and a charge cap at 150 percent of the estimate. Overrun raises a flag. This is fair only while the estimate is true.
 - Per Work Order. The ceiling on the card. Kim stops there.
 - Per goal. The same, plus turns with no progress. See `work-modes.md`.

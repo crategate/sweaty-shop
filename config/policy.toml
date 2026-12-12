@@ -41,6 +41,8 @@ contains = ["rm -rf /", "rm -rf ~", "rm -rf /*", "rm -rf .git", "> /dev/sd", "| 
 name = [
   "ls", "cat", "head", "tail", "wc", "file", "stat", "du", "df", "which", "type", "command",
   "echo", "printf", "pwd", "whoami", "date", "uname", "printenv", "env",
+  # cd only moves the shell for the rest of its own command line. What runs after it is judged on its own.
+  "cd",
   "grep", "rg", "find", "fd", "tree", "diff", "cmp", "sort", "uniq", "cut", "tr",
   "sed", "awk", "jq", "yq", "basename", "dirname", "realpath", "readlink",
   "true", "false", "test", "sha256sum", "md5sum", "xxd", "hexdump", "strings",
@@ -57,6 +59,8 @@ name = [
 git = [
   "status", "log", "diff", "show", "branch", "rev-parse", "shortlog", "blame",
   "ls-files", "describe", "merge-base", "worktree list", "config --get", "config --list",
+  # what a reviewer reads. None of these write a ref or a file.
+  "ls-tree", "cat-file", "rev-list", "merge-tree", "name-rev", "show-ref", "for-each-ref",
 ]
 # build and test commands. Reversible, so they run free inside the project.
 build = [

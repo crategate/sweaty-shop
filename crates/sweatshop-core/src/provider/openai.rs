@@ -22,6 +22,18 @@ pub fn build_body(
     effort: &str,
     max_tokens: u64,
 ) -> serde_json::Value {
+    // Most vendors read reasoning back only on a turn that called tools. One
+    // reads it on every turn, and the model file says which.
+    let messages: Vec<ChatMessage> = messages
+        .iter()
+        .map(|message| {
+            if model.reasoning_every_turn || message.tool_calls.is_some() || message.role != "assistant" {
+                message.clone()
+            } else {
+                ChatMessage { reasoning_content: None, ..message.clone() }
+            }
+        })
+        .collect();
     let mut body = json!({
         "model": model.id,
         "messages": messages,

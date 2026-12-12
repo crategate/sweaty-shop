@@ -14,6 +14,7 @@ pub mod highlight;
 pub mod keymap;
 pub mod keys;
 pub mod model;
+pub mod popups;
 pub mod term;
 pub mod theme;
 pub mod views;

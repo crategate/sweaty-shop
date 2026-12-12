@@ -117,6 +117,9 @@ pub enum Event {
         id: String,
         agent: AgentId,
         text: String,
+        /// A short line for the desk, when the text is a prompt the harness wrote.
+        #[serde(default)]
+        shown: Option<String>,
     },
     /// One finished assistant turn. Authoritative. A client may receive it with
     /// or without the deltas that streamed before it.

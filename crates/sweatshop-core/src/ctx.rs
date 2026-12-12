@@ -31,6 +31,14 @@ pub struct AppCtx {
     pub shelf: crate::bookshelf::Shelf,
     /// Fetch and search that never hang.
     pub web: crate::web::Web,
+    /// The router's priors and floors.
+    pub router: crate::router::Rules,
+    /// One line per finished unit. History outranks a prior once there is enough of it.
+    pub results: crate::budget::ResultsLedger,
+    /// What the boss may change while the Shop is open.
+    pub tune: std::sync::RwLock<crate::config::Tune>,
+    /// Keys swapped in while the Shop is open. They stand over the file and the shell.
+    pub keys: std::sync::RwLock<std::collections::HashMap<String, String>>,
 }
 
 impl AppCtx {
@@ -62,13 +70,38 @@ impl AppCtx {
         let ledger = crate::budget::UsageLedger::open(&paths)?;
         let shelf = crate::bookshelf::Shelf::load(cfg.bookshelf_dir(), false);
         let web = crate::web::Web::new(&cfg.web, &secrets, paths.cache_dir.join("web"))?;
+        let router = crate::router::Rules::load(&paths)?;
+        let results = crate::budget::ResultsLedger::open(&paths)?;
+        let tune = std::sync::RwLock::new(cfg.tune());
+        let keys = std::sync::RwLock::new(std::collections::HashMap::new());
 
-        Ok(AppCtx { cfg, paths, catalog, secrets, http, llm, jev, cwd, root, policy, staff, ledger, shelf, web })
+        Ok(AppCtx { cfg, paths, catalog, secrets, http, llm, jev, cwd, root, policy, staff, ledger, shelf, web, router, results, tune, keys })
     }
 
     /// The key for a provider, or None when the provider needs none.
+    /// The settings as they stand right now.
+    pub fn tune(&self) -> crate::config::Tune {
+        self.tune.read().map(|t| *t).unwrap_or_else(|_| self.cfg.tune())
+    }
+
+    pub fn retune(&self, change: impl FnOnce(&mut crate::config::Tune)) {
+        if let Ok(mut tune) = self.tune.write() {
+            change(&mut tune);
+        }
+    }
+
     pub fn key_for(&self, provider: &crate::catalog::Provider) -> Option<crate::secrets::Secret> {
+        if let Some(value) = self.keys.read().ok().and_then(|keys| keys.get(&provider.api_key_env).cloned()) {
+            return (!value.is_empty()).then(|| crate::secrets::Secret::new(value));
+        }
         self.secrets.get(&provider.api_key_env)
+    }
+
+    /// Hold a swapped key for the rest of this process.
+    pub fn swap_key(&self, name: &str, value: &str) {
+        if let Ok(mut keys) = self.keys.write() {
+            keys.insert(name.to_string(), value.to_string());
+        }
     }
 
     pub fn redact(&self, text: &str) -> String {
