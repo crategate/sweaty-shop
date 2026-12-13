@@ -1,6 +1,6 @@
 //! The runtime. One reader owns the terminal, one task owns the model, and the
 //! two meet on a channel. Nothing else reads a key and nothing else draws.
-//! [shelf: .agents/architecture]
+//! [shelf: sweaty-shop/build/architecture]
 
 use std::collections::HashMap;
 use std::io::{stdout, Write};
@@ -17,8 +17,8 @@ use sweatshop_core::event::Event;
 use sweatshop_core::policy::{ApprovalRequest, Approvals};
 use sweatshop_core::shift::ShiftStore;
 use sweatshop_core::workorder::{Priced, Plan, Status as OrderStatus};
-use sweatshop_core::{agent, kim, router, secrets, swarm, workorder, AgentId, Bus};
-use sweatshop_core::kim::{Goal, GoalStatus, Intake};
+use sweatshop_core::{agent, planning, router, secrets, swarm, workorder, AgentId, Bus};
+use sweatshop_core::planning::{Goal, GoalStatus, Intake};
 use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 
@@ -151,6 +151,7 @@ async fn drive(shop: AppCtx, options: Options, sheet_popup: bool, launcher: Laun
         }
         while let Ok(agent) = finished.try_recv() {
             state.running.remove(&agent);
+            state.tasks.remove(&agent);
             woke.repaint = true;
         }
         if woke.behind {
@@ -193,8 +194,9 @@ async fn drive(shop: AppCtx, options: Options, sheet_popup: bool, launcher: Laun
         }
     }
 
-    state.stop_all();
-    state.recording.cancel();
+    if let Err(error) = state.close_current().await {
+        tracing::error!("shift closeout failed: {error:#}");
+    }
     let (spend, id) = (model.live.total(), state.store.id.clone());
     // Said on the real screen, once the guard is gone. It is held until then.
     PARTING.get_or_init(|| format!("{id}  {spend}"));
@@ -294,12 +296,19 @@ fn paint(frame: &mut ratatui::Frame, model: &mut Model, themes: &(Theme, Theme),
 async fn apply(effect: Effect, model: &mut Model, state: &mut Shop, themes: &mut (Theme, Theme), launcher: &Launcher, more: &mut Vec<Effect>) -> bool {
     match effect {
         Effect::StartPlan { brief, goal } => {
-            // His own key moved him to Kim's thread, so the work is in front of him.
+            let Some(foreman) = state.shop.staff.foreman() else {
+                model.notice("planning needs a staff profile with role foreman; configure a roster book or use a contractor");
+                return false;
+            };
+            let (id, name) = (foreman.id.clone(), foreman.name.clone());
             let first = state.first_model();
-            model.watch_kim(first);
+            model.watch_foreman(&id, &name, first);
             state.start_plan(brief, goal);
         }
         Effect::AnswerIntake { text } => state.answer(text),
+        Effect::ResolveQuestion { id, answer, source } => {
+            state.bus.publish(Event::QuestionResolved { id, answer, source, at: sweatshop_core::shift::now() });
+        }
         Effect::ApproveOrder => state.approve(model).await,
         Effect::RejectOrder { note } => state.reject(model, note),
         Effect::MergeUnit(index) => state.merge(model, index).await,
@@ -369,8 +378,8 @@ async fn apply(effect: Effect, model: &mut Model, state: &mut Shop, themes: &mut
             }
         }
         Effect::Yank(text) => yank(&text),
-        Effect::OpenShift(id) => switch_shift(model, state, Some(id)),
-        Effect::NewShift => switch_shift(model, state, None),
+        Effect::OpenShift(id) => switch_shift(model, state, Some(id)).await,
+        Effect::NewShift => switch_shift(model, state, None).await,
         Effect::ReloadTheme => match Theme::load(&state.shop.paths, &model.boss.themes.1) {
             Ok(theme) => {
                 themes.1 = theme;
@@ -392,15 +401,18 @@ struct Shop {
     /// Gate questions by sign-off id, and answers that came before the question.
     gates: Arc<Mutex<Gates>>,
     running: HashMap<AgentId, CancellationToken>,
+    tasks: HashMap<AgentId, tokio::task::JoinHandle<()>>,
+    swarm_tasks: Vec<tokio::task::JoinHandle<()>>,
     /// Where a finished run reports itself.
     finished: mpsc::UnboundedSender<AgentId>,
     /// The recorder of the current shift. Left behind when the boss switches.
     recording: CancellationToken,
+    recorder: Option<tokio::task::JoinHandle<()>>,
     /// The swarm running the approved order, when one is.
     swarm: Option<Running>,
     /// Every priced line of the order in play.
     lines: Vec<Priced>,
-    /// Kim's work on a brief, between the boss's answers.
+    /// Chuma's work on a brief, between the boss's answers.
     pipeline: Option<Pipeline>,
     /// Where a task asks the loop for its next step.
     wake: mpsc::UnboundedSender<Wake>,
@@ -412,7 +424,7 @@ struct Running {
     commands: mpsc::UnboundedSender<swarm::Command>,
 }
 
-/// Kim's work on a brief, between the boss's answers.
+/// Chuma's work on a brief, between the boss's answers.
 #[derive(Clone)]
 struct Pipeline {
     brief: String,
@@ -427,8 +439,8 @@ impl Shop {
     #[allow(clippy::too_many_arguments)]
     fn start(shop: Arc<AppCtx>, store: Arc<ShiftStore>, bus: Bus, approvals: Approvals, finished: mpsc::UnboundedSender<AgentId>, wake: mpsc::UnboundedSender<Wake>) -> Shop {
         let recording = CancellationToken::new();
-        tokio::spawn(agent::record_until(store.clone(), shop.secrets.clone(), bus.subscribe(), recording.clone()));
-        Shop { shop, store, bus, approvals, gates: Arc::new(Mutex::new(Gates::default())), running: HashMap::new(), finished, recording, swarm: None, lines: Vec::new(), pipeline: None, wake }
+        let recorder = Some(tokio::spawn(agent::record_until(store.clone(), shop.secrets.clone(), bus.subscribe(), recording.clone())));
+        Shop { shop, store, bus, approvals, gates: Arc::new(Mutex::new(Gates::default())), running: HashMap::new(), tasks: HashMap::new(), swarm_tasks: Vec::new(), finished, recording, recorder, swarm: None, lines: Vec::new(), pipeline: None, wake }
     }
 
     /// Read the shift log into the view. Anyone the log says is running was cut
@@ -481,11 +493,13 @@ impl Shop {
         self.running.insert(agent.clone(), token.clone());
         let (shop, store, bus, approvals, finished) =
             (self.shop.clone(), self.store.clone(), self.bus.clone(), self.approvals.clone(), self.finished.clone());
-        tokio::spawn(async move {
+        let done_agent = agent.clone();
+        let task = tokio::spawn(async move {
             agent::run(shop, store, bus, Some(approvals), spec, token).await;
             // The token goes when the run is really over.
-            let _ = finished.send(agent);
+            let _ = finished.send(done_agent);
         });
+        self.tasks.insert(agent, task);
         Ok(())
     }
 
@@ -504,21 +518,44 @@ impl Shop {
         }
     }
 
-    /// Move to another shift. Everyone in this one stops and its log stops taking events.
-    fn switch(&mut self, store: Arc<ShiftStore>) {
+    async fn close_current(&mut self) -> anyhow::Result<()> {
         self.stop_all();
+        let tasks = std::mem::take(&mut self.tasks);
+        for (_, task) in tasks {
+            let _ = task.await;
+        }
+        for task in std::mem::take(&mut self.swarm_tasks) {
+            let _ = task.await;
+        }
         self.recording.cancel();
+        if let Some(recorder) = self.recorder.take() {
+            recorder.await?;
+        }
+        let shop = self.shop.clone();
+        let store = self.store.clone();
+        tokio::task::spawn_blocking(move || {
+            let book = sweatshop_core::memory::default_book(&shop.cwd, &shop.cfg.bookshelf_dir());
+            sweatshop_core::memory::roll(&store, &shop.cfg.bookshelf_dir(), &shop.secrets, &book)
+        }).await??;
+        Ok(())
+    }
+
+    /// Move to another shift. Everyone in this one stops and its log stops taking events.
+    async fn switch(&mut self, store: Arc<ShiftStore>) {
+        if let Err(error) = self.close_current().await {
+            tracing::error!("shift closeout failed: {error:#}");
+        }
         self.store = store;
         self.recording = CancellationToken::new();
-        tokio::spawn(agent::record_until(self.store.clone(), self.shop.secrets.clone(), self.bus.subscribe(), self.recording.clone()));
+        self.recorder = Some(tokio::spawn(agent::record_until(self.store.clone(), self.shop.secrets.clone(), self.bus.subscribe(), self.recording.clone())));
     }
 }
 
 /// Everything the second stage asks of the runtime. Plans, orders, the swarm,
 /// goals, and the settings.
 impl Shop {
-    fn kim() -> AgentId {
-        AgentId::from("kim")
+    fn foreman(&self) -> Option<AgentId> {
+        self.shop.staff.foreman().map(|profile| AgentId::from(profile.id.as_str()))
     }
 
     #[allow(clippy::type_complexity)]
@@ -526,9 +563,13 @@ impl Shop {
         (self.shop.clone(), self.store.clone(), self.bus.clone(), self.approvals.clone(), self.finished.clone(), self.wake.clone())
     }
 
-    /// Kim reads a brief. A goal is one objective kept alive across rounds.
+    /// Chuma reads a brief. A goal is one objective kept alive across rounds.
     fn start_plan(&mut self, brief: String, goal: bool) {
-        if self.running.contains_key(&Self::kim()) {
+        if self.foreman().is_none() {
+            self.bus.publish(Event::Notice { text: "planning needs a staff profile with role foreman; configure a roster book or use a contractor".into() });
+            return;
+        }
+        if self.running.contains_key(&self.foreman().unwrap_or_else(|| AgentId::from("foreman"))) {
             return;
         }
         let (brief, goal) = if goal {
@@ -544,7 +585,7 @@ impl Shop {
     }
 
     fn next_round(&mut self, brief: String, goal: Goal) {
-        if self.running.contains_key(&Self::kim()) {
+        if self.running.contains_key(&self.foreman().unwrap_or_else(|| AgentId::from("foreman"))) {
             return;
         }
         let pipe = Pipeline { brief, intake: None, reply: String::new(), round: 0, goal: Some(goal) };
@@ -553,45 +594,53 @@ impl Shop {
     }
 
     fn read(&mut self, pipe: Pipeline) {
+        let Some(foreman) = self.foreman() else {
+            self.bus.publish(Event::Notice { text: "planning needs a staff profile with role foreman".into() });
+            return;
+        };
         let token = CancellationToken::new();
-        self.running.insert(Self::kim(), token.clone());
+        self.running.insert(foreman.clone(), token.clone());
         let (shop, store, bus, approvals, finished, wake) = self.parts();
         tokio::spawn(async move {
             let previous = pipe.intake.clone().map(|intake| (intake, pipe.reply.clone()));
-            let got = kim::read(&shop, &store, &bus, &pipe.brief, previous.as_ref().map(|(intake, reply)| (intake, reply.as_str())), pipe.round, token.child_token()).await;
+            let got = planning::read(&shop, &store, &bus, &pipe.brief, previous.as_ref().map(|(intake, reply)| (intake, reply.as_str())), pipe.round, token.child_token()).await;
             let intake = match got {
                 Ok(intake) => intake,
                 Err(why) => {
                     bus.publish(Event::Notice { text: why });
-                    let _ = finished.send(AgentId::from("kim"));
+                    let _ = finished.send(foreman.clone());
                     return;
                 }
             };
             bus.publish(Event::Intake { json: serde_json::to_value(&intake).unwrap_or_default() });
             let pipe = Pipeline { intake: Some(intake.clone()), ..pipe };
-            match kim::gate(&intake, pipe.round) {
-                kim::Gate::Small => {
-                    bus.publish(Event::Notice { text: "Kim calls this a small ask, with no plan to write. It is back in the draft. Send it as it is".into() });
+            match planning::gate(&intake, pipe.round) {
+                planning::Gate::Small => {
+                    bus.publish(Event::Notice { text: "Chuma calls this a small ask, with no plan to write. It is back in the draft. Send it as it is".into() });
                     let brief = pipe.brief.split("\n\nThis is a goal.").next().unwrap_or(&pipe.brief).to_string();
                     let _ = wake.send(Wake::Draft(brief));
                 }
-                kim::Gate::Ask => {
-                    bus.publish(Event::Notice { text: format!("Kim asks {} things about the brief. Each one carries his default", intake.open().len()) });
+                planning::Gate::Ask => {
+                    bus.publish(Event::Notice { text: format!("Chuma asks {} things about the brief. Each one carries his default", intake.open().len()) });
                 }
-                kim::Gate::Ready => writing(shop, store, bus, approvals, pipe, token.child_token()).await,
+                planning::Gate::Ready => writing(shop, store, bus, approvals, pipe, token.child_token()).await,
             }
-            let _ = finished.send(AgentId::from("kim"));
+            let _ = finished.send(foreman.clone());
         });
     }
 
-    /// The questions are answered. Kim writes the order.
+    /// The questions are answered. Chuma writes the order.
     fn write(&mut self, pipe: Pipeline) {
+        let Some(foreman) = self.foreman() else {
+            self.bus.publish(Event::Notice { text: "planning needs a staff profile with role foreman".into() });
+            return;
+        };
         let token = CancellationToken::new();
-        self.running.insert(Self::kim(), token.clone());
+        self.running.insert(foreman.clone(), token.clone());
         let (shop, store, bus, approvals, finished, _) = self.parts();
         tokio::spawn(async move {
             writing(shop, store, bus, approvals, pipe, token).await;
-            let _ = finished.send(AgentId::from("kim"));
+            let _ = finished.send(foreman.clone());
         });
     }
 
@@ -602,9 +651,9 @@ impl Shop {
             self.pipeline = Some(pipe);
             return;
         };
-        let closed = if text.trim().is_empty() { Some(intake.clone()) } else { kim::parse_reply(&text, &intake) };
+        let closed = if text.trim().is_empty() { Some(intake.clone()) } else { planning::parse_reply(&text, &intake) };
         let Some(mut answered) = closed else {
-            // Free words. Kim reads them.
+            // Free words. Chuma reads them.
             pipe.round += 1;
             pipe.reply = text;
             self.pipeline = Some(pipe.clone());
@@ -623,10 +672,10 @@ impl Shop {
         self.write(pipe);
     }
 
-    /// The plan went back with a note. Kim writes it again with the note in front of him.
+    /// The plan went back with a note. Chuma writes it again with the note in front of him.
     fn reject(&mut self, model: &mut Model, note: String) {
         let Some(proposal) = model.live.proposal.take() else { return };
-        self.bus.publish(Event::Notice { text: "The plan went back to Kim with your note".into() });
+        self.bus.publish(Event::Notice { text: "The plan went back to Chuma with your note".into() });
         let brief = format!("{}\n\n## The boss sent the last plan back\n\n{note}\n\nWrite it again with that in mind.", proposal.brief);
         let pipe = Pipeline { brief, intake: Some(proposal.intake), reply: note, round: 0, goal: None };
         self.pipeline = Some(pipe.clone());
@@ -668,7 +717,7 @@ impl Shop {
                 self.lines = lines;
                 self.swarm = Some(Running { token, commands: handle.commands });
                 let wake = self.wake.clone();
-                tokio::spawn(async move {
+                let task = tokio::spawn(async move {
                     match handle.done.await {
                         Ok(_) => {
                             let _ = wake.send(Wake::SwarmDone);
@@ -676,6 +725,7 @@ impl Shop {
                         Err(e) => tracing::error!("the swarm task ended early, {e}"),
                     }
                 });
+                self.swarm_tasks.push(task);
             }
             Err(why) => model.notice(format!("the swarm could not start. {why}")),
         }
@@ -687,7 +737,7 @@ impl Shop {
         let spent = self.shop.ledger.window(at - chrono::Duration::hours(5));
         let blocked = router::blocked(&self.shop).await;
         let results = self.shop.results.all();
-        kim::price(order, &kim::Market { catalog: &self.shop.catalog, rules: &self.shop.router, results: &results, ledger: &self.shop.ledger, spent: &spent, blocked: &blocked, at }).unwrap_or_default()
+        planning::price(order, &planning::Market { catalog: &self.shop.catalog, rules: &self.shop.router, staff: &self.shop.staff, results: &results, ledger: &self.shop.ledger, spent: &spent, blocked: &blocked, at }).unwrap_or_default()
     }
 
     /// Bring one accepted unit back. A running swarm does it. A stopped one is asked directly.
@@ -750,11 +800,11 @@ impl Shop {
     }
 }
 
-/// Kim writes the order. The harness validates it, prices it, caps it, and puts
+/// Chuma writes the order. The harness validates it, prices it, caps it, and puts
 /// it in front of the boss. A plan that still fails validation never gets there.
 async fn writing(shop: Arc<AppCtx>, store: Arc<ShiftStore>, bus: Bus, approvals: Approvals, pipe: Pipeline, token: CancellationToken) {
     let Some(intake) = pipe.intake.clone() else { return };
-    let written = kim::write(&shop, &store, &bus, Some(approvals), &pipe.brief, &intake, token).await;
+    let written = planning::write(&shop, &store, &bus, Some(approvals), &pipe.brief, &intake, token).await;
     let order = match written {
         Ok(order) => order,
         Err(why) => {
@@ -762,18 +812,18 @@ async fn writing(shop: Arc<AppCtx>, store: Arc<ShiftStore>, bus: Bus, approvals:
             return;
         }
     };
-    let report = workorder::validate(&order, &shop.router.known(), &kim::payroll(&shop.staff));
+    let report = workorder::validate(&order, &shop.router.known(), &shop.staff);
     if !report.is_clear() {
         let named: Vec<String> = report.problems.iter().take(3).map(|problem| problem.text.clone()).collect();
-        bus.publish(Event::Notice { text: format!("The plan still has {} problems after one repair. {}. Kim's thread has the rest", report.problems.len(), named.join(". ")) });
+        bus.publish(Event::Notice { text: format!("The plan still has {} problems after one repair. {}. Chuma's thread has the rest", report.problems.len(), named.join(". ")) });
         return;
     }
     let at = chrono::Utc::now();
     let spent = shop.ledger.window(at - chrono::Duration::hours(5));
     let blocked = router::blocked(&shop).await;
     let results = shop.results.all();
-    let market = kim::Market { catalog: &shop.catalog, rules: &shop.router, results: &results, ledger: &shop.ledger, spent: &spent, blocked: &blocked, at };
-    let proposal = match kim::propose(&pipe.brief, intake, order, &market, shop.cfg.agent.max_turns, shop.cfg.agent.overrun_ratio) {
+    let market = planning::Market { catalog: &shop.catalog, rules: &shop.router, staff: &shop.staff, results: &results, ledger: &shop.ledger, spent: &spent, blocked: &blocked, at };
+    let proposal = match planning::propose(&pipe.brief, intake, order, &market, shop.cfg.agent.max_turns, shop.cfg.agent.overrun_ratio) {
         Ok(proposal) => proposal,
         Err(why) => {
             bus.publish(Event::Notice { text: format!("The order could not be priced. {why}") });
@@ -787,7 +837,7 @@ async fn writing(shop: Arc<AppCtx>, store: Arc<ShiftStore>, bus: Bus, approvals:
             goal.check = Goal::take_check(&proposal.intake);
         }
         if goal.ceiling.credits == 0.0 && goal.ceiling.usd == 0.0 {
-            let rounds = kim::GOAL_ROUNDS as f64;
+            let rounds = planning::GOAL_ROUNDS as f64;
             goal.ceiling = workorder::Ceiling { credits: proposal.card.credits * rounds, usd: proposal.card.usd * rounds, turns: 0, minutes: 0 };
         }
         bus.publish(Event::Goal { json: serde_json::to_value(&goal).unwrap_or_default() });
@@ -875,7 +925,7 @@ fn open_shift(shop: &AppCtx, named: Option<String>) -> anyhow::Result<ShiftStore
 }
 
 /// Another shift takes the desk. This one keeps its draft, the next one brings its own.
-fn switch_shift(model: &mut Model, state: &mut Shop, named: Option<String>) {
+async fn switch_shift(model: &mut Model, state: &mut Shop, named: Option<String>) {
     let _ = state.store.save_draft(&model.boss.composer.save());
     let opened = match &named {
         Some(id) => ShiftStore::open(&state.shop.paths.data_dir, id),
@@ -883,7 +933,7 @@ fn switch_shift(model: &mut Model, state: &mut Shop, named: Option<String>) {
     };
     match opened {
         Ok(store) => {
-            state.switch(Arc::new(store));
+            state.switch(Arc::new(store)).await;
             model.live = live_of(&state.shop, &state.store);
             state.restore(model);
             model.boss.cursor = 0;
@@ -904,6 +954,7 @@ fn live_of(shop: &AppCtx, store: &ShiftStore) -> Live {
     let project = shop.root.file_name().map(|name| name.to_string_lossy().to_string()).unwrap_or_else(|| shop.root.display().to_string());
     Live {
         threads: Vec::new(),
+        questions: Vec::new(),
         tray: Vec::new(),
         notice: None,
         info: Info { models, staff, shifts: shifts(shop), project, keys: key_rows(shop), settings: setting_rows(shop.tune()) },
@@ -1040,7 +1091,7 @@ mod tests {
         let paths = sweatshop_core::config::Paths { config_dir: dir.path().to_path_buf(), ..sweatshop_core::config::Paths::detect() };
         let keymap = Keymap::load(&paths).unwrap();
         std::mem::forget(dir);
-        let live = Live { threads: vec![], tray: vec![], notice: None, info: Info::default(), shift: String::new(), private: false, landed: None, intake: None, proposal: None, plan: None, goal: None };
+        let live = Live { threads: vec![], questions: vec![], tray: vec![], notice: None, info: Info::default(), shift: String::new(), private: false, landed: None, intake: None, proposal: None, plan: None, goal: None };
         Model::new(keymap, live, Instant::now(), "solarized-light", "solarized-dark")
     }
 

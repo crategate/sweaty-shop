@@ -83,6 +83,10 @@ pub fn assemble(profile: &Profile, persona_weight: f64, task: &str, index: Optio
         ),
     ));
     sections.push(("role rules", format!("Rules:\n{}", clip_items(&profile.rules, MAX_RULES_TOKENS))));
+    // The guide is read on demand, never loaded. One line says where it is.
+    if !profile.guide.is_empty() {
+        sections.push(("guide", format!("Your guide is on the bookshelf at {}. shelf_open it before work that is new to you.", profile.guide)));
+    }
 
     // The weight says which character layers load. A contractor has none.
     if weight > 0.0 && (!profile.style.strengths.is_empty() || !profile.style.habits.is_empty()) {
@@ -147,36 +151,42 @@ mod tests {
     use super::*;
 
     fn staff() -> crate::staff::Staff {
-        let dir = tempfile::tempdir().unwrap();
-        let paths = crate::config::Paths { config_dir: dir.path().to_path_buf(), ..crate::config::Paths::detect() };
-        let staff = crate::staff::Staff::load(&paths).unwrap();
-        std::mem::forget(dir);
-        staff
+        crate::staff::tests::fixture()
     }
 
     #[test]
     fn a_zero_weight_loads_the_role_and_no_character() {
-        let kim = staff().get("kim").unwrap().clone();
-        let p = assemble(&kim, 0.0, "Write a plan.", None, &[]);
-        assert!(p.system.contains("You are Kim, Shop Foreman"));
+        let chuma = staff().get("chuma").unwrap().clone();
+        let p = assemble(&chuma, 0.0, "Write a plan.", None, &[]);
+        assert!(p.system.contains("You are Chuma, Shop Foreman"));
         assert!(p.system.contains(HOUSE_RULES.trim()));
-        assert!(!p.system.contains("garment plant"), "backstory stays out at zero");
+        assert!(!p.system.contains("Swahili"), "backstory stays out at zero");
         assert!(!p.system.contains("Strengths"));
+        assert!(p.system.contains("Your guide is on the bookshelf at staff/chuma"), "the guide is named, never loaded");
         let names: Vec<&str> = p.sections.iter().map(|s| s.name).collect();
-        assert_eq!(names, ["house rules", "role card", "role rules", "task"]);
+        assert_eq!(names, ["house rules", "role card", "role rules", "guide", "task"]);
     }
 
     #[test]
     fn the_weight_decides_the_layers() {
-        let kim = staff().get("kim").unwrap().clone();
-        let mid = assemble(&kim, 0.6, "t", None, &[]);
-        assert!(mid.system.contains("Strengths") && mid.system.contains("garment plant"));
-        assert!(!mid.system.contains("Terse"), "voice needs the full weight");
+        let chuma = staff().get("chuma").unwrap().clone();
+        let mid = assemble(&chuma, 0.6, "t", None, &[]);
+        assert!(mid.system.contains("Strengths") && mid.system.contains("Swahili"));
+        assert!(!mid.system.contains("Short orders"), "voice needs the full weight");
         assert!(mid.system.contains("Persona influence for this unit, 6 of 10"));
-        let full = assemble(&kim, 1.0, "t", None, &[]);
-        assert!(full.system.contains("Terse"));
+        let full = assemble(&chuma, 1.0, "t", None, &[]);
+        assert!(full.system.contains("Short orders"));
         assert!(full.system.contains("10 of 10"));
-        assert!(assemble(&kim, 3.0, "t", None, &[]).system.contains("10 of 10"), "the weight is clamped");
+        assert!(assemble(&chuma, 3.0, "t", None, &[]).system.contains("10 of 10"), "the weight is clamped");
+    }
+
+    #[test]
+    fn no_member_of_staff_loses_a_rule_to_the_cap() {
+        // A rule dropped at the cap is a rule the boss never sees go missing.
+        for profile in staff().all() {
+            let rules = assemble(profile, 0.0, "t", None, &[]).sections.into_iter().find(|s| s.name == "role rules").unwrap();
+            assert!(rules.tokens < MAX_RULES_TOKENS - 8, "{} sits too close to the rules cap at {} tokens", profile.id, rules.tokens);
+        }
     }
 
     #[test]
@@ -209,6 +219,7 @@ mod tests {
         let profile = crate::staff::Staff::contractor(1);
         let p = assemble(&profile, 1.0, "t", None, &[]);
         assert!(!p.system.contains("Persona influence"), "a nameless contractor has no character to load");
+        assert!(!p.sections.iter().any(|s| s.name == "guide"), "a contractor has no guide to name");
     }
 
     #[test]

@@ -1,3 +1,9 @@
+---
+name: determinism
+description: The ladder from a type down to a cloud model turn, and the judgment ratchet. Use when a check is only an opinion, when a judgment repeats, or when a script could replace a call.
+verified: 2026-12-12
+---
+
 # Determinism
 
 LLMs are non-deterministic and expensive. Anything that can become more deterministic gets pursued, proposed, and integrated. The boss's guiding principle, 2026-12-11.
@@ -31,11 +37,15 @@ Every unit has exactly one.
 - `Command`. An argv and a cwd. Exit 0 passes. This is the target.
 - `Judge`. A written criterion a reviewer reads. This is a fallback and is flagged in the plan.
 
-Kim flags every `Judge` check at plan time and proposes a command to replace it. The ledger tracks the share of judgment-only units. The trend should go down.
+Chuma flags every `Judge` check at plan time and proposes a command to replace it. The ledger tracks the share of judgment-only units. The trend should go down.
 
 ## The judgment ratchet
 
-Every Jev call and every `Judge` check is logged with its input and outcome. Ji-woo's report lists judgments that come out the same way over and over. Those become rules. [shelf: harness/judgment/jev-api]
+Every Jev event records its scrubbed atomic questions, available outcomes and confidence, cache state, content hash, unit kind, and optional charge. Raw Jev state is never logged. Unit outcomes record command versus judged checks, attempt, pass state, model, effort, persona, and charge.
+
+`sweatshop memory ratchet` measures first-attempt passes, judged-check share, credits per pass, questions, resolutions, and Jev cache use. Three matching Jev questions, `NOTES:` lines, or unresolved questions produce a proposal with evidence, expected saving, failure risk, and `status: proposed`. Debrief embeds the same proposals.
+
+Ji-woo ranks the evidence. Chuma prices implementation. The boss approves a rule, script, template, routing experiment, or context-contract change. Reviewed proposals may be filed at `sweaty-shop/ratchet`; the report never promotes itself. [shelf: harness/judgment/jev-api]
 
 ## Caching
 

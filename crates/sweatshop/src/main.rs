@@ -3,13 +3,14 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use clap::{Parser, Subcommand};
+use sha2::Digest as _;
 use sweatshop_core::ctx::AppCtx;
 use sweatshop_core::event::Event;
-use sweatshop_core::kim::Proposal;
+use sweatshop_core::planning::Proposal;
 
 use anyhow::Context;
 use sweatshop_core::workorder::{self, Plan, Status};
-use sweatshop_core::{agent, kim, ping, router, shift, swarm, Bus};
+use sweatshop_core::{agent, planning, ping, router, shift, swarm, Bus};
 use tokio_util::sync::CancellationToken;
 
 #[derive(Parser)]
@@ -41,7 +42,7 @@ enum Cmd {
         /// low, high, or max
         #[arg(long)]
         effort: Option<String>,
-        /// A staff id such as kim, a number for a contractor, or a contractor by default
+        /// A staff id such as chuma, a number for a contractor, or a contractor by default
         #[arg(long)]
         agent: Option<String>,
         /// Persona weight for this run, 0.0 to 1.0
@@ -81,12 +82,73 @@ enum Cmd {
         /// The order `sweatshop plan` wrote
         file: PathBuf,
     },
+    /// Rebuild, resume, import, and verify filesystem memory
+    Memory {
+        #[command(subcommand)]
+        cmd: MemoryCmd,
+    },
+}
+
+#[derive(Subcommand)]
+enum MemoryCmd {
+    /// Rebuild one shift's digest, resume capsule, candidates, current state, and journal
+    Roll {
+        #[arg(long)]
+        shift: String,
+        #[arg(long)]
+        book: Option<String>,
+    },
+    /// Print a capped continuation capsule for the latest or named shift
+    Resume {
+        #[arg(long)]
+        shift: Option<String>,
+    },
+    /// Deterministic closeout, plus a model draft only with explicit spend approval
+    Debrief {
+        #[arg(long)]
+        shift: String,
+        #[arg(long)]
+        book: Option<String>,
+        #[arg(long)]
+        approve_model_call: bool,
+        #[arg(long)]
+        model: Option<String>,
+        #[arg(long, default_value_t = 5.0)]
+        max_credits: f64,
+    },
+    /// Check generated schemas, caps, map links, and digest freshness
+    Verify,
+    /// Import one explicitly selected zcode JSONL rollout
+    ImportZcode {
+        #[arg(long)]
+        rollout: PathBuf,
+    },
+    /// Search rebuilt shift memory with deterministic lexical filters
+    Search {
+        query: String,
+        #[arg(long)]
+        project: Option<String>,
+        #[arg(long)]
+        date: Option<String>,
+        #[arg(long)]
+        kind: Option<String>,
+        #[arg(long)]
+        shift: Option<String>,
+        #[arg(long, default_value_t = 20)]
+        limit: usize,
+    },
+    /// Print measured repeated-judgment and first-pass reports
+    Ratchet,
 }
 
 #[derive(Subcommand)]
 enum ModelsCmd {
-    /// Call every configured model once
-    Ping,
+    /// Call every configured model once, or only the named model
+    Ping {
+        /// Model id from models.toml. Jev is skipped when this is set
+        #[arg(long)]
+        model: Option<String>,
+    },
     /// List configured models and their credit multipliers
     List,
 }
@@ -115,6 +177,14 @@ fn dim(text: &str) -> String {
     }
 }
 
+async fn finish_headless(shop: &Arc<AppCtx>, store: &Arc<shift::ShiftStore>, recording: CancellationToken, recorder: tokio::task::JoinHandle<()>) -> anyhow::Result<()> {
+    recording.cancel();
+    recorder.await?;
+    let book = memory_book(shop, None);
+    sweatshop_core::memory::roll(store, &shop.cfg.bookshelf_dir(), &shop.secrets, &book)?;
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn headless_run(
     ctx: AppCtx,
@@ -136,7 +206,8 @@ async fn headless_run(
     store.set_title(&text.chars().take(80).collect::<String>())?;
     let bus = Bus::new();
     let mut rx = bus.subscribe();
-    tokio::spawn(agent::record(store.clone(), shop.secrets.clone(), bus.subscribe()));
+    let recording = CancellationToken::new();
+    let recorder = tokio::spawn(agent::record_until(store.clone(), shop.secrets.clone(), bus.subscribe(), recording.clone()));
 
     // In headless mode nobody can answer a gate, so every gate is a refusal.
     let spec = agent::spec_for(&shop, &text, who.as_deref(), model, effort, persona, max_turns, Vec::new())?;
@@ -196,6 +267,7 @@ async fn headless_run(
             store.id
         ))
     );
+    finish_headless(&shop, &store, recording, recorder).await?;
     Ok(())
 }
 
@@ -208,7 +280,7 @@ fn read_order(file: &std::path::Path) -> anyhow::Result<Proposal> {
 /// Check an order against everything that can be checked without a model, and
 /// say what is wrong with it.
 fn check(order: &workorder::WorkOrder, shop: &AppCtx) -> anyhow::Result<()> {
-    let report = workorder::validate(order, &shop.router.known(), &kim::payroll(&shop.staff));
+    let report = workorder::validate(order, &shop.router.known(), &shop.staff);
     for problem in report.problems.iter().chain(&report.warnings) {
         let unit = problem.unit.as_deref().map(|unit| format!("{unit}: ")).unwrap_or_default();
         println!("{} {unit}{}", if report.problems.contains(problem) { "problem" } else { "warning" }, problem.text);
@@ -219,7 +291,7 @@ fn check(order: &workorder::WorkOrder, shop: &AppCtx) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Take a brief through the clarity gate and write a priced work order. Kim
+/// Take a brief through the clarity gate and write a priced work order. Chuma
 /// reads, asks on stdin with his default beside each question, writes, and the
 /// harness validates and prices. Nothing is spent on the work itself.
 async fn headless_plan(ctx: AppCtx, brief: Vec<String>, yes: bool, validate: Option<PathBuf>) -> anyhow::Result<()> {
@@ -229,13 +301,17 @@ async fn headless_plan(ctx: AppCtx, brief: Vec<String>, yes: bool, validate: Opt
         return check(&proposal.plan.order, &shop);
     }
     let text = brief.join(" ");
+    if shop.staff.foreman().is_none() {
+        anyhow::bail!("planning needs a staff profile with role foreman; configure a roster book or use `sweatshop run`");
+    }
     if text.trim().is_empty() {
         anyhow::bail!("plan needs a brief");
     }
     let store = Arc::new(shift::ShiftStore::create(&shop.paths.data_dir, &shop.cwd)?);
     store.set_title(&text.chars().take(80).collect::<String>())?;
     let bus = Bus::new();
-    tokio::spawn(agent::record(store.clone(), shop.secrets.clone(), bus.subscribe()));
+    let recording = CancellationToken::new();
+    let recorder = tokio::spawn(agent::record_until(store.clone(), shop.secrets.clone(), bus.subscribe(), recording.clone()));
     tokio::spawn({
         let mut notices = bus.subscribe();
         async move {
@@ -247,14 +323,15 @@ async fn headless_plan(ctx: AppCtx, brief: Vec<String>, yes: bool, validate: Opt
         }
     });
     let token = CancellationToken::new();
-    let mut intake = kim::read(&shop, &store, &bus, &text, None, 0, token.clone()).await.map_err(anyhow::Error::msg)?;
-    if kim::gate(&intake, 0) == kim::Gate::Small {
-        println!("Kim calls this a small ask, with no plan to write. Send it straight.");
+    let mut intake = planning::read(&shop, &store, &bus, &text, None, 0, token.clone()).await.map_err(anyhow::Error::msg)?;
+    if planning::gate(&intake, 0) == planning::Gate::Small {
+        println!("Chuma calls this a small ask, with no plan to write. Send it straight.");
         println!("  sweatshop run \"{text}\"");
+        finish_headless(&shop, &store, recording, recorder).await?;
         return Ok(());
     }
-    if kim::gate(&intake, 0) == kim::Gate::Ask {
-        println!("Kim asks. Enter takes his default.");
+    if planning::gate(&intake, 0) == planning::Gate::Ask {
+        println!("Chuma asks. Enter takes his default.");
         let mut reply = String::new();
         for question in intake.open() {
             println!("  {}  {}\n      default  {}", question.id, question.ask, question.default);
@@ -267,7 +344,7 @@ async fn headless_plan(ctx: AppCtx, brief: Vec<String>, yes: bool, validate: Opt
             }
         }
         // A blank answer is the default, and so is a question left out of the template.
-        intake = kim::parse_reply(&reply, &intake).unwrap_or_else(|| intake.clone());
+        intake = planning::parse_reply(&reply, &intake).unwrap_or_else(|| intake.clone());
         for question in &mut intake.open_questions {
             if question.answer.is_none() {
                 question.answer = Some(question.default.clone());
@@ -275,11 +352,11 @@ async fn headless_plan(ctx: AppCtx, brief: Vec<String>, yes: bool, validate: Opt
         }
         bus.publish(Event::Intake { json: serde_json::to_value(&intake)? });
     }
-    let order = kim::write(&shop, &store, &bus, None, &text, &intake, token).await.map_err(anyhow::Error::msg)?;
+    let order = planning::write(&shop, &store, &bus, None, &text, &intake, token).await.map_err(anyhow::Error::msg)?;
     check(&order, &shop)?;
     let at = chrono::Utc::now();
     let (spent, blocked, results) = (shop.ledger.window(at - chrono::Duration::hours(5)), router::blocked(&shop).await, shop.results.all());
-    let proposal = kim::propose(&text, intake, order, &kim::Market { catalog: &shop.catalog, rules: &shop.router, results: &results, ledger: &shop.ledger, spent: &spent, blocked: &blocked, at }, shop.cfg.agent.max_turns, shop.cfg.agent.overrun_ratio).map_err(anyhow::Error::msg)?;
+    let proposal = planning::propose(&text, intake, order, &planning::Market { catalog: &shop.catalog, rules: &shop.router, staff: &shop.staff, results: &results, ledger: &shop.ledger, spent: &spent, blocked: &blocked, at }, shop.cfg.agent.max_turns, shop.cfg.agent.overrun_ratio).map_err(anyhow::Error::msg)?;
     let path = store.dir.join("order.json");
     store.save_json("order.json", &serde_json::to_value(&proposal)?)?;
     println!("{}\n", proposal.plan.order.goal);
@@ -291,11 +368,12 @@ async fn headless_plan(ctx: AppCtx, brief: Vec<String>, yes: bool, validate: Opt
         let work = proposal.lines.iter().find(|line| line.unit == unit.id && line.stage == workorder::Stage::Work);
         println!("  {:<14} {:<10} {:<16} {:<5} {:>8.3} credits  {}", unit.id, unit.kind, work.map_or(String::new(), |line| line.pick.model.clone()), work.map_or(String::new(), |line| line.pick.effort.clone()), proposal.plan.estimate(&unit.id, &proposal.lines).credits, unit.check.text());
     }
-    for problem in &workorder::validate(&proposal.plan.order, &shop.router.known(), &kim::payroll(&shop.staff)).warnings {
+    for problem in &workorder::validate(&proposal.plan.order, &shop.router.known(), &shop.staff).warnings {
         println!("  judgment check  {}", problem.text);
     }
     println!("\nsaved to {}", path.display());
     println!("run it with   sweatshop order {}", path.display());
+    finish_headless(&shop, &store, recording, recorder).await?;
     Ok(())
 }
 
@@ -309,7 +387,8 @@ async fn headless_order(ctx: AppCtx, file: PathBuf) -> anyhow::Result<()> {
     let store = Arc::new(shift::ShiftStore::create(&shop.paths.data_dir, &shop.cwd)?);
     store.set_title(&proposal.plan.order.goal.chars().take(80).collect::<String>())?;
     let bus = Bus::new();
-    tokio::spawn(agent::record(store.clone(), shop.secrets.clone(), bus.subscribe()));
+    let recording = CancellationToken::new();
+    let recorder = tokio::spawn(agent::record_until(store.clone(), shop.secrets.clone(), bus.subscribe(), recording.clone()));
     let handle = swarm::start(shop.clone(), store.clone(), bus.clone(), proposal.plan, proposal.lines, CancellationToken::new()).await.map_err(anyhow::Error::msg)?;
     tokio::spawn({
         let token = handle.token.clone();
@@ -354,9 +433,97 @@ async fn headless_order(ctx: AppCtx, file: PathBuf) -> anyhow::Result<()> {
     println!("\n{}", plan.report.as_deref().unwrap_or_default());
     let failed = plan.progress.iter().filter(|progress| matches!(progress.state, workorder::State::Failed | workorder::State::Stopped | workorder::State::Skipped)).count();
     println!("shift {}. Spent {} of an estimated {}.", store.id, plan.spent(), plan.estimated);
+    finish_headless(&shop, &store, recording, recorder).await?;
     if failed > 0 {
         anyhow::bail!("{failed} of {} units did not finish", plan.order.units.len());
     }
+    Ok(())
+}
+
+fn memory_book(shop: &AppCtx, named: Option<String>) -> String {
+    named.unwrap_or_else(|| sweatshop_core::memory::default_book(&shop.cwd, &shop.cfg.bookshelf_dir()))
+}
+
+fn open_memory_shift(shop: &AppCtx, id: Option<String>) -> anyhow::Result<shift::ShiftStore> {
+    match id {
+        Some(id) => shift::ShiftStore::open(&shop.paths.data_dir, &id).map_err(Into::into),
+        None => sweatshop_core::memory::latest_store(&shop.paths.data_dir),
+    }
+}
+
+fn roll_memory(shop: &AppCtx, id: &str, book: Option<String>) -> anyhow::Result<sweatshop_core::memory::RollResult> {
+    let store = shift::ShiftStore::open(&shop.paths.data_dir, id)?;
+    let book = memory_book(shop, book);
+    let result = sweatshop_core::memory::roll(&store, &shop.cfg.bookshelf_dir(), &shop.secrets, &book)?;
+    println!("shift {}: {} events, {} questions, {} checks", store.id, result.digest.events.last, result.digest.questions.len(), result.digest.checks.len());
+    println!("digest {}", store.dir.join("digest.json").display());
+    println!("current {}", result.current.display());
+    Ok(result)
+}
+
+#[derive(serde::Deserialize)]
+struct ModelDraft {
+    #[serde(default)]
+    candidates: Vec<ModelCandidate>,
+}
+
+#[derive(serde::Deserialize)]
+struct ModelCandidate {
+    kind: String,
+    statement: String,
+    #[serde(default)]
+    supersedes: Option<String>,
+}
+
+async fn model_debrief(shop: Arc<AppCtx>, store: shift::ShiftStore, model: Option<String>, max_credits: f64) -> anyhow::Result<()> {
+    let model = model.unwrap_or_else(|| "glm-5.4".into());
+    let effort = shop.catalog.model(&model).map(|m| sweatshop_core::catalog::starting_effort(&m.efforts)).unwrap_or_else(|| "high".into());
+    let estimate = sweatshop_core::event::Usage { input: 8_000, cached: 0, output: 1_200, estimated: true };
+    let charge = shop.catalog.charge(&model, &estimate, chrono::Utc::now());
+    if max_credits <= 0.0 || charge.credits > max_credits || charge.usd > 0.0 {
+        anyhow::bail!("estimated debrief {charge} exceeds the approved {max_credits} credit ceiling");
+    }
+    let store = Arc::new(store);
+    let digest = sweatshop_core::memory::build_digest(&store, &shop.secrets)?;
+    let input = format!("Distill this shift into at most 12 reusable memory candidates. Return JSON only: {{\"candidates\":[{{\"kind\":\"decision|correction|procedure|project_fact\",\"statement\":\"one atomic statement\",\"supersedes\":null}}]}}. No secrets, no new facts, no routing or procedure promotion. Every statement needs evidence in this digest.\n{}", serde_json::to_string(&digest)?);
+    let mut spec = agent::spec_for(&shop, &input, Some("999"), model, effort, 0.0, Some(1), Vec::new())?;
+    spec.tools.clear();
+    spec.readonly = true;
+    let bus = Bus::new();
+    let recording = CancellationToken::new();
+    let recorder = tokio::spawn(agent::record_until(store.clone(), shop.secrets.clone(), bus.subscribe(), recording.clone()));
+    println!("approved model debrief estimate {charge}; ceiling {max_credits} credits; {}", agent::meter(&spec));
+    let summary = agent::run(shop.clone(), store.clone(), bus, None, spec, CancellationToken::new()).await;
+    finish_headless(&shop, &store, recording, recorder).await?;
+    if summary.reason != "done" {
+        anyhow::bail!("model debrief stopped: {}", summary.reason);
+    }
+    let draft: ModelDraft = planning::parse_json(&summary.reply).map_err(anyhow::Error::msg)?;
+    if draft.candidates.len() > 12 {
+        anyhow::bail!("model returned more than 12 candidates");
+    }
+    let path = store.dir.join("debrief.json");
+    let mut debrief: sweatshop_core::memory::Debrief = serde_json::from_slice(&std::fs::read(&path)?)?;
+    debrief.mode = "model_draft".into();
+    debrief.model_reply = Some(summary.reply.clone());
+    for candidate in draft.candidates {
+        if candidate.statement.trim().is_empty() || candidate.statement.len() > 2_000 {
+            anyhow::bail!("model candidate is empty or over 2000 bytes");
+        }
+        let id = format!("{:x}", sha2::Sha256::digest(format!("{}:{}", store.id, candidate.statement).as_bytes()));
+        debrief.candidates.push(sweatshop_core::memory::MemoryCandidate {
+            id,
+            kind: candidate.kind,
+            statement: candidate.statement,
+            source_shift: store.id.clone(),
+            events: digest.events.clone(),
+            created: sweatshop_core::shift::now(),
+            verification: "model_unreviewed".into(),
+            supersedes: candidate.supersedes,
+        });
+    }
+    sweatshop_core::memory::write_atomic(&path, &format!("{}\n", serde_json::to_string_pretty(&debrief)?))?;
+    println!("actual {}. Model candidates remain unaccepted; review debrief.json", summary.charge);
     Ok(())
 }
 
@@ -369,13 +536,19 @@ fn main() -> anyhow::Result<()> {
     let outcome = runtime.block_on(async move {
         match cli.cmd.unwrap_or(Cmd::Desk) {
             Cmd::Desk => sweatshop_tui::app::run(ctx, sweatshop_tui::app::Options { shift: cli.shift }).await?,
-            Cmd::Models { cmd: ModelsCmd::Ping } => {
-                let ids: Vec<String> = ctx.catalog.models.iter().map(|m| m.id.clone()).collect();
+            Cmd::Models { cmd: ModelsCmd::Ping { model } } => {
+                let ping_all = model.is_none();
+                let ids: Vec<String> = match model {
+                    Some(id) => vec![id],
+                    None => ctx.catalog.models.iter().map(|m| m.id.clone()).collect(),
+                };
                 let mut reports = Vec::new();
                 for id in &ids {
                     reports.push(ping::ping_model(&ctx, id).await);
                 }
-                reports.push(ping::ping_jev(&ctx).await);
+                if ping_all {
+                    reports.push(ping::ping_jev(&ctx).await);
+                }
                 ping::print(&reports);
             }
             Cmd::Models { cmd: ModelsCmd::List } => {
@@ -385,6 +558,7 @@ fn main() -> anyhow::Result<()> {
                         .meters
                         .map(|x| format!("in {} cached {} out {}", x.input, x.cached, x.output))
                         .or(m.prices.map(|p| format!("$in {} cached {} out {}", p.input, p.cached, p.output)))
+                        .or_else(|| (m.requests > 0.0).then(|| format!("{} credits/request", m.requests)))
                         .unwrap_or_else(|| "free".into());
                     println!("{:<18} {:<6} {:<14} ctx {:>9}  {}", m.id, m.provider, effort, m.context, meters);
                 }
@@ -407,6 +581,62 @@ fn main() -> anyhow::Result<()> {
             }
             Cmd::Plan { brief, yes, validate } => headless_plan(ctx, brief, yes, validate).await?,
             Cmd::Order { file } => headless_order(ctx, file).await?,
+            Cmd::Memory { cmd } => match cmd {
+                MemoryCmd::Roll { shift, book } => {
+                    roll_memory(&ctx, &shift, book)?;
+                }
+                MemoryCmd::Resume { shift } => {
+                    let store = open_memory_shift(&ctx, shift)?;
+                    let path = store.dir.join("resume.md");
+                    if !path.exists() {
+                        roll_memory(&ctx, &store.id, None)?;
+                    }
+                    print!("{}", std::fs::read_to_string(path)?);
+                }
+                MemoryCmd::Debrief { shift, book, approve_model_call, model, max_credits } => {
+                    let store = open_memory_shift(&ctx, Some(shift))?;
+                    let book = memory_book(&ctx, book);
+                    let debrief = sweatshop_core::memory::debrief(&store, &ctx.cfg.bookshelf_dir(), &ctx.secrets, &book, &ctx.paths.data_dir)?;
+                    println!("shift {}: {} candidates, {} ratchet proposals", store.id, debrief.candidates.len(), debrief.ratchet.len());
+                    println!("debrief {}", store.dir.join("debrief.json").display());
+                    if approve_model_call {
+                        model_debrief(Arc::new(ctx), store, model, max_credits).await?;
+                    }
+                }
+                MemoryCmd::Verify => {
+                    let problems = sweatshop_core::memory::verify(&ctx.paths.data_dir, &ctx.cfg.bookshelf_dir(), &ctx.secrets)?;
+                    for problem in &problems {
+                        eprintln!("{problem}");
+                    }
+                    if !problems.is_empty() {
+                        anyhow::bail!("memory verification found {} problems", problems.len());
+                    }
+                    println!("memory verification passed");
+                }
+                MemoryCmd::ImportZcode { rollout } => {
+                    let store = sweatshop_core::memory::zcode::import(&rollout, &ctx.paths.data_dir, &ctx.cwd, &ctx.secrets)?;
+                    println!("imported shift {}", store.id);
+                    roll_memory(&ctx, &store.id, None)?;
+                }
+                MemoryCmd::Search { query, project, date, kind, shift, limit } => {
+                    let hits = sweatshop_core::memory::search(&ctx.paths.data_dir, &ctx.secrets, &sweatshop_core::memory::MemoryQuery {
+                        text: query,
+                        project,
+                        date,
+                        kind,
+                        shift,
+                        limit,
+                    })?;
+                    for hit in hits {
+                        println!("{}  {}  {}  {}", hit.shift, hit.created, hit.kind, hit.text);
+                        println!("  {}", hit.source.display());
+                    }
+                }
+                MemoryCmd::Ratchet => {
+                    let report = sweatshop_core::memory::ratchet::report(&ctx.paths.data_dir)?;
+                    print!("{}", sweatshop_core::memory::ratchet::markdown(&report));
+                }
+            },
             Cmd::Keys => {
                 let keymap = sweatshop_tui::keymap::Keymap::load(&ctx.paths)?;
                 print!("{}", sweatshop_tui::keymap::cheatsheet(&keymap));

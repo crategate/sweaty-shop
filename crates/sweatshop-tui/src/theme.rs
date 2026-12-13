@@ -1,5 +1,5 @@
 //! Themes. Every color and fade duration is a token in a theme file. Widget
-//! code never holds a color. [shelf: .agents/views-and-hotkeys]
+//! code never holds a color. [shelf: sweaty-shop/manual/views-and-hotkeys]
 
 use anyhow::{Context, Result};
 use ratatui::style::Color;
@@ -58,6 +58,7 @@ slots! {
     wait => "wait",
     ok => "ok",
     running => "running",
+    ask => "ask",
     mode_normal_fg => "mode_normal_fg",
     mode_normal_bg => "mode_normal_bg",
     mode_insert_fg => "mode_insert_fg",

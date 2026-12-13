@@ -1,3 +1,9 @@
+---
+name: web-tools
+description: Fetch, search, proxies, and Brave control, none of which may hang. Use when a fetch or a search timed out, or when a task needs the boss's browser.
+verified: 2026-12-12
+---
+
 # Web Tools
 
 Search and browser access hanging is a repeated problem in the boss's last harness. Nothing here may hang. [shelf: kev/machine-and-tools/web-search-fallbacks]

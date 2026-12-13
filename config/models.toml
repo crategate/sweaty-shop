@@ -35,8 +35,15 @@ billing = "usd"
 balance_url = "https://api.moonshot.ai/v1/users/me/balance"
 balance_pointer = "/data/available_balance"
 
-# A Kimi Code membership key is a different product on a different base.
-# Read the shelf piece harness/providers/kimi-code before adding one.
+[[providers]]
+id = "kimi-code"
+label = "Kimi Code Moderato"
+kind = "openai_chat"
+base_url = "https://api.kimi.ai/coding/v1"
+api_key_env = "KIMI_CODE_API_KEY"
+plan = "moderato"
+# Kimi Code meters requests, but publishes no numeric plan quotas. Add the
+# moderato quota from the Kimi Code Console here when the account shows it.
 
 [[providers]]
 id = "deepseek"
@@ -119,6 +126,14 @@ output = 4.0
 
 [models.extra_body]
 thinking = { type = "enabled" }
+
+[[models]]
+id = "k3.1-pro"
+provider = "kimi-code"
+context = 262144                 # Moderato. Allegretto and above unlock 1M
+max_out = 32768
+requests = 1.0
+efforts = ["low", "high", "max"] # thinking is required
 
 [[models]]
 id = "kimi-k3.1-pro"

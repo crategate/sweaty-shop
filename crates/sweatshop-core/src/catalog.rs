@@ -202,6 +202,9 @@ impl Catalog {
         if let Some(credits) = self.credits(model_id, usage, at) {
             return Charge::credits(credits);
         }
+        if model.requests > 0.0 && self.provider_of(model).is_some_and(|p| p.billing == Billing::Credits) {
+            return Charge::credits(model.requests);
+        }
         let Some(prices) = model.prices else {
             return Charge::default();
         };
@@ -415,6 +418,22 @@ mod tests {
         assert_eq!(p.billing, Billing::Usd);
         assert_eq!(p.base_url, "https://api.moonshot.ai/v1");
         assert!(c.quota(p).is_none(), "a money provider has no rolling window");
+    }
+
+    #[test]
+    fn kimi_code_moderato_uses_its_own_endpoint_and_request_meter() {
+        let c = catalog();
+        let m = c.model("k3.1-pro").unwrap();
+        assert_eq!(m.provider, "kimi-code");
+        assert_eq!(m.context, 262_144);
+        assert_eq!(m.efforts, ["low", "high", "max"]);
+        let p = c.provider("kimi-code").unwrap();
+        assert_eq!(p.billing, Billing::Credits);
+        assert_eq!(p.base_url, "https://api.kimi.ai/coding/v1");
+        assert_eq!(p.api_key_env, "KIMI_CODE_API_KEY");
+        assert_eq!(p.plan, "moderato");
+        let usage = Usage { input: 0, cached: 0, output: 0, estimated: true };
+        assert_eq!(c.charge("k3.1-pro", &usage, Utc::now()).credits, 1.0);
     }
 
     #[test]

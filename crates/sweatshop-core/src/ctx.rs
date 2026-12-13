@@ -62,13 +62,13 @@ impl AppCtx {
         let jev_http = reqwest::Client::builder()
             .user_agent(&cfg.web.user_agent)
             .build()?;
-        let jev = JevClient::new(jev_http, &cfg.jev, jev_key);
+        let jev = JevClient::new(jev_http, &cfg.jev, jev_key, secrets.clone());
 
         let root = cwd.canonicalize().unwrap_or_else(|_| cwd.clone());
         let policy = std::sync::Arc::new(crate::policy::Rules::load(&paths)?);
-        let staff = crate::staff::Staff::load(&paths)?;
-        let ledger = crate::budget::UsageLedger::open(&paths)?;
         let shelf = crate::bookshelf::Shelf::load(cfg.bookshelf_dir(), false);
+        let staff = crate::staff::Staff::load(&cfg.bookshelf_dir(), &cfg.staff.books)?;
+        let ledger = crate::budget::UsageLedger::open(&paths)?;
         let web = crate::web::Web::new(&cfg.web, &secrets, paths.cache_dir.join("web"))?;
         let router = crate::router::Rules::load(&paths)?;
         let results = crate::budget::ResultsLedger::open(&paths)?;

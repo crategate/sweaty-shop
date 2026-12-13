@@ -18,6 +18,7 @@ warn = "#cb4b16"
 wait = "#b58900"
 ok = "#859900"
 running = "#2aa198"
+ask = "#6c71c4"               # a raised question. Violet, beside the orange of needs you
 
 mode_normal_fg = "#fdf6e3"
 mode_normal_bg = "#657b83"

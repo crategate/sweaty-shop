@@ -8,11 +8,12 @@ fn live() -> Live {
     let now = Instant::now();
     Live {
         threads: vec![Thread::new(AgentId::from("c-001"), "C-001", "glm-5.4", "high", now)],
+        questions: Vec::new(),
         tray: Vec::new(),
         notice: None,
         info: Info {
             models: vec![("glm-5.4".into(), vec!["low".into(), "high".into()])],
-            staff: vec![("kim".into(), "Kim".into(), "Shop Foreman".into())],
+            staff: vec![("chuma".into(), "Chuma".into(), "Shop Foreman".into())],
             shifts: vec![("shift-1".into(), "earlier".into())],
             project: "demo".into(),
             keys: Vec::new(),
@@ -78,7 +79,7 @@ fn storm(seed: u64, rounds: usize) -> Vec<Event> {
     (0..rounds)
         .map(|i| {
             let usage = Usage { input: 10, cached: 0, output: 5, estimated: false };
-            match rand() % 12 {
+            match rand() % 13 {
                 0 => Event::TextDelta { agent: agent.clone(), text: format!("chunk {i} ") },
                 1 => Event::ReasoningDelta { agent: agent.clone(), text: "thinking ".into() },
                 2 => Event::ToolArgsDelta { agent: agent.clone(), call: 0, text: "read {}".into() },
@@ -108,6 +109,7 @@ fn storm(seed: u64, rounds: usize) -> Vec<Event> {
                 8 => Event::SignOff { id: format!("s{}", rand() % 3), agent: agent.clone(), tool: "bash".into(), title: "git push".into(), detail: "one-way door".into() },
                 9 => Event::SignOffResolved { id: format!("s{}", rand() % 3), approved: rand() % 2 == 0 },
                 10 => Event::Usage { agent: agent.clone(), provider: "zai".into(), model: "glm-5.4".into(), effort: "high".into(), usage, charge: Charge::credits(0.5) },
+                11 => Event::Question { id: format!("q{}", rand() % 3), agent: agent.clone(), ask: "Does the ledger count a rerun?".into(), default: "Yes, as its own line".into() },
                 _ => Event::Heartbeat { agent: AgentId::from(if rand() % 2 == 0 { "c-001" } else { "c-002" }) },
             }
         })
@@ -127,6 +129,47 @@ fn an_async_storm_never_touches_the_boss() {
     assert!(!m.live.threads[0].blocks.is_empty(), "and the transcript still grew");
     assert!(m.live.threads[0].spent.credits > 0.0, "and the spend was counted");
     assert_eq!(m.live.threads.len(), 2, "an unknown agent got a row of its own");
+    assert!(m.live.threads.iter().any(|t| t.blocks.iter().any(|b| matches!(b, Block::Question { .. }))), "and the storm raised questions");
+}
+
+fn question(agent: &str) -> Event {
+    Event::Question { id: "q1".into(), agent: AgentId::from(agent), ask: "Does the ledger count a rerun?".into(), default: "Yes, as its own line".into() }
+}
+
+#[test]
+fn a_raised_question_turns_the_row_and_never_stops_the_work() {
+    let mut m = model();
+    let now = Instant::now();
+    m.reduce(&started(), now);
+    m.reduce(&Event::AgentStarted { agent: AgentId::from("c-002"), model: "glm-5.4".into(), effort: "high".into(), persona: 0.0 }, now);
+    assert_eq!(m.live.floor(), [0, 1], "two running rows sit by name");
+
+    m.reduce(&question("c-002"), now);
+    let asking = m.live.threads.iter().position(|t| t.agent.0 == "c-002").unwrap();
+    let thread = &m.live.threads[asking];
+    assert_eq!(thread.state.word(), "asking");
+    assert!(thread.now.starts_with("asking. Does the ledger count a rerun?"), "{}", thread.now);
+    assert!(matches!(thread.blocks.last(), Some(Block::Question { ask, default }) if ask == "Does the ledger count a rerun?" && default == "Yes, as its own line"));
+    assert_eq!(m.live.floor(), [asking, 0], "a question sorts above plain running");
+    // The work went on, so the boss still cannot send a second message or quit.
+    assert!(thread.is_busy() && m.live.anyone_busy());
+    assert!(m.live.tray.is_empty(), "a question is not a gate. Nothing waits on it");
+
+    // The run ends and the row says so. The question stays in the thread.
+    m.reduce(&Event::AgentStopped { agent: AgentId::from("c-002"), reason: "done".into() }, now);
+    assert_eq!(m.live.threads[asking].state.word(), "done");
+    assert!(matches!(m.live.threads[asking].blocks.last(), Some(Block::Question { .. })));
+
+    // A question that lands after the run ended moves nothing.
+    m.reduce(&question("c-002"), now);
+    assert_eq!(m.live.threads[asking].state.word(), "done");
+
+    // A new run starts clean.
+    m.reduce(&started(), now);
+    m.reduce(&question("c-001"), now);
+    assert_eq!(m.live.threads[0].state.word(), "asking");
+    m.reduce(&started(), now);
+    assert_eq!(m.live.threads[0].state.word(), "running", "a fresh run does not inherit the last one's question");
 }
 
 #[test]
@@ -316,15 +359,15 @@ fn commands_do_what_they_say_and_a_bad_one_is_named() {
     press(&mut m, Key::Esc);
 
     press(&mut m, Key::Char(':'));
-    type_text(&mut m, "agent kim");
+    type_text(&mut m, "agent chuma");
     press(&mut m, Key::Enter);
     assert_eq!(m.live.threads.len(), 2);
-    assert_eq!(m.active().unwrap().name, "Kim");
+    assert_eq!(m.active().unwrap().name, "Chuma");
 
     press(&mut m, Key::Char('h'));
     assert_eq!(m.active().unwrap().name, "C-001", "h and l move between threads");
     press(&mut m, Key::Char('l'));
-    assert_eq!(m.active().unwrap().name, "Kim");
+    assert_eq!(m.active().unwrap().name, "Chuma");
 }
 
 #[test]
@@ -356,9 +399,9 @@ fn a_picker_filters_and_picks() {
     press(&mut m, Key::Enter);
     assert_eq!(m.live.threads[0].model, "glm-5.4");
     let _ = leader(&mut m, Key::Char('w'));
-    type_text(&mut m, "ki");
+    type_text(&mut m, "chu");
     press(&mut m, Key::Enter);
-    assert_eq!(m.active().unwrap().name, "Kim");
+    assert_eq!(m.active().unwrap().name, "Chuma");
 }
 
 #[test]
@@ -422,10 +465,34 @@ fn scrolling_leaves_follow_and_comes_back() {
     assert_eq!(m.boss.offset, 0);
 }
 
+#[test]
+fn worker_questions_resolve_only_on_boss_keys_and_survive_completion() {
+    let mut m = model();
+    let now = Instant::now();
+    m.boss.composer.set("draft stays");
+    m.reduce(&Event::AgentStarted { agent: "c-001".into(), model: "glm-5.4".into(), effort: "high".into(), persona: 0.0 }, now);
+    m.reduce(&question("c-001"), now);
+    m.reduce(&Event::AgentStopped { agent: "c-001".into(), reason: "done".into() }, now);
+    assert_eq!(m.live.threads[0].state, AgentState::Done);
+    assert!(m.live.threads[0].now.contains("1 question unresolved"));
+    assert_eq!(m.live.unresolved_questions().count(), 1);
+    assert!(!m.boss.questions_open, "events never open the view");
+
+    press(&mut m, Key::Char(' '));
+    press(&mut m, Key::Char('Q'));
+    assert!(m.boss.questions_open);
+    assert_eq!(m.boss.composer.text, "draft stays");
+    let effects = press(&mut m, Key::Char('a'));
+    assert_eq!(effects, vec![Effect::ResolveQuestion { id: "q1".into(), answer: "Yes, as its own line".into(), source: "boss_default".into() }]);
+    m.reduce(&Event::QuestionResolved { id: "q1".into(), answer: "Yes, as its own line".into(), source: "boss_default".into(), at: "2026-12-12T00:00:00Z".into() }, now);
+    assert_eq!(m.live.unresolved_questions().count(), 0);
+    assert!(!m.live.threads[0].flags.contains(&"question".to_string()));
+}
+
 // ---- the second stage. Orders, questions, and the settings ----
 
 use sweatshop_core::budget::Card;
-use sweatshop_core::kim::{Goal, GoalStatus, Intake, Proposal, Question};
+use sweatshop_core::planning::{Goal, GoalStatus, Intake, Proposal, Question};
 use sweatshop_core::router::Pick;
 use sweatshop_core::workorder::{Ceiling, Check, Merge, Priced, Plan, Size, Stage, Status, WorkOrder};
 
@@ -442,9 +509,10 @@ fn order_units() -> Vec<sweatshop_core::workorder::Unit> {
             kind: "code".into(),
             size: Size::M,
             persona: 0.0,
-            lead: "kim".into(),
+            lead: "chuma".into(),
             polish: false,
             sensitive: false,
+            context: Default::default(),
         })
         .collect()
 }
@@ -560,7 +628,7 @@ fn questions_wait_for_the_boss_and_take_his_answers_or_every_default() {
     assert_eq!(effects, vec![Effect::AnswerIntake { text: "q1: PEG\nq2: \n".into() }, Effect::SaveDraft], "a draft with questions open is an answer");
     assert!(m.boss.composer.is_empty());
     // The runtime publishes the answered intake. With nothing open, the draft is a brief.
-    let answered = sweatshop_core::kim::parse_reply("q1: PEG\nq2: the CLI\n", &asked()).unwrap();
+    let answered = sweatshop_core::planning::parse_reply("q1: PEG\nq2: the CLI\n", &asked()).unwrap();
     m.reduce(&Event::Intake { json: json(&answered) }, Instant::now());
     let effects = chord(&mut m, &[Key::Char(' '), Key::Char('p')]);
     assert!(effects.is_empty(), "nothing to plan is a notice and nothing else. {effects:?}");

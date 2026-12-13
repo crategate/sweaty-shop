@@ -1,6 +1,6 @@
 //! Fetch and search that never hang. A hard deadline on every call, retries
 //! inside it, a disk cache, and a fallback chain for search.
-//! [shelf: .agents/web-tools] [shelf: kev/machine-and-tools/web-search-fallbacks]
+//! [shelf: sweaty-shop/manual/web-tools] [shelf: kev/machine-and-tools/web-search-fallbacks]
 
 use std::collections::HashMap;
 use std::path::PathBuf;

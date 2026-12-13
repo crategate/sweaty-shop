@@ -1,6 +1,6 @@
 //! The cheatsheet in its own window. Foot and kitty open one. A terminal named
 //! in the environment gets one on a best effort. Anything else falls back to
-//! the popup inside the Shop. [shelf: .agents/views-and-hotkeys]
+//! the popup inside the Shop. [shelf: sweaty-shop/manual/views-and-hotkeys]
 
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};

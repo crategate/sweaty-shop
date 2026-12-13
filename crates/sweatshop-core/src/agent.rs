@@ -76,7 +76,7 @@ pub struct RunSummary {
 
 /// Who runs, on what, with which tools. The one builder the headless run and
 /// the desk share, so neither can drift. No profile owns a model or an effort.
-/// The caller names both. [shelf: .agents/staff-and-routing]
+/// The caller names both. [shelf: sweaty-shop/manual/staff-and-routing]
 #[allow(clippy::too_many_arguments)]
 pub fn spec_for(
     shop: &AppCtx,
@@ -87,6 +87,47 @@ pub fn spec_for(
     persona: f64,
     max_turns: Option<u32>,
     history: Vec<ChatMessage>,
+) -> anyhow::Result<AgentSpec> {
+    let index = std::fs::read_to_string(shop.root.join("AGENTS.md")).ok();
+    let shelf: Vec<(String, String)> = shop
+        .shelf
+        .top(text, 3)
+        .into_iter()
+        .map(|(path, piece)| {
+            let date = shop.shelf.verified(&path).map(|d| format!("  verified {d}")).unwrap_or_default();
+            (format!("{path}{date}"), piece)
+        })
+        .collect();
+    build_spec(shop, text, who, model, effort, persona, max_turns, history, index, shelf)
+}
+
+/// A fresh unit or review prompt with explicitly named shelf pieces and no broad project history.
+#[allow(clippy::too_many_arguments)]
+pub fn spec_for_fresh(
+    shop: &AppCtx,
+    text: &str,
+    who: Option<&str>,
+    model: String,
+    effort: String,
+    persona: f64,
+    max_turns: Option<u32>,
+    shelf: Vec<(String, String)>,
+) -> anyhow::Result<AgentSpec> {
+    build_spec(shop, text, who, model, effort, persona, max_turns, Vec::new(), None, shelf)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_spec(
+    shop: &AppCtx,
+    text: &str,
+    who: Option<&str>,
+    model: String,
+    effort: String,
+    persona: f64,
+    max_turns: Option<u32>,
+    history: Vec<ChatMessage>,
+    index: Option<String>,
+    shelf: Vec<(String, String)>,
 ) -> anyhow::Result<AgentSpec> {
     let profile = match who {
         // A contractor by number, `2`, or by badge, `c-002`.
@@ -102,17 +143,6 @@ pub fn spec_for(
         anyhow::bail!("{model} takes effort {}, not {effort}", catalog_model.efforts.join(", "));
     }
     let tools = crate::tools::for_capabilities(&profile.capabilities);
-    let index = std::fs::read_to_string(shop.root.join("AGENTS.md")).ok();
-    // Every prompt runs one shelf search. The top pieces ride along, with the date each was verified.
-    let shelf: Vec<(String, String)> = shop
-        .shelf
-        .top(text, 3)
-        .into_iter()
-        .map(|(path, piece)| {
-            let date = shop.shelf.verified(&path).map(|d| format!("  verified {d}")).unwrap_or_default();
-            (format!("{path}{date}"), piece)
-        })
-        .collect();
     let prompt = crate::prompt::assemble(&profile, persona, text, index.as_deref(), &shelf);
     Ok(AgentSpec {
         agent: AgentId::from(profile.id.as_str()),
@@ -133,7 +163,10 @@ pub fn spec_for(
 
 /// The meter of a spec's prompt, one line. Every section is counted.
 pub fn meter(spec: &AgentSpec) -> String {
-    format!("{} prompt tokens", crate::prompt::tokens(&spec.system) + crate::prompt::tokens(&spec.context))
+    let system = crate::prompt::tokens(&spec.system);
+    let task = crate::prompt::tokens(&spec.context);
+    let history: usize = spec.history.iter().map(|message| crate::prompt::tokens(&message.content)).sum();
+    format!("{} prompt tokens (system {system}, task {task}, history {history})", system + task + history)
 }
 
 /// Run one agent until it finishes, hits a ceiling, or is stopped.
@@ -402,8 +435,8 @@ const LONG_THINK_SECS: u64 = 120;
 const QUIET_FLAG: u32 = 8;
 const QUIET_STOP: u32 = 16;
 
-/// Watches one run for waste. Kim's stop rules and the boss in Micromanage read
-/// the same flags. [shelf: .agents/work-modes]
+/// Watches one run for waste. Chuma's stop rules and the boss in Micromanage read
+/// the same flags. [shelf: sweaty-shop/manual/work-modes]
 #[derive(Default)]
 struct Watchdog {
     last_call: Option<(String, String)>,
@@ -484,11 +517,24 @@ fn ticker(bus: Bus, agent: AgentId, token: CancellationToken) -> tokio::task::Jo
 /// "interrupted" for each, because a tool call must always be answered. The
 /// reasoning of every earlier turn is left out, because this is a new turn.
 pub fn history_from_log(store: &ShiftStore, agent: &AgentId) -> Vec<ChatMessage> {
+    compact_history(store, history_full(store, agent))
+}
+
+fn history_full(store: &ShiftStore, agent: &AgentId) -> Vec<ChatMessage> {
     let mut out: Vec<ChatMessage> = Vec::new();
+    let mut my_questions = std::collections::HashSet::new();
     for event in store.load() {
         let mine = event.agent().is_some_and(|a| a == agent);
         match &event {
             Event::User { text, .. } if mine => out.push(ChatMessage::user(text)),
+            Event::Question { id, .. } if mine => {
+                my_questions.insert(id.clone());
+            }
+            Event::QuestionResolved { id, answer, source, .. } => {
+                if my_questions.contains(id) {
+                    out.push(ChatMessage::user(format!("Resolution for earlier question {id}, from {source}: {answer}. Apply this to later work; the earlier run kept its stated default.")));
+                }
+            }
             Event::Assistant { tool_calls, .. } if mine => {
                 // A new message starts a new turn. The reasoning of an earlier
                 // turn stays out of it, as the vendors ask. Only a tool loop in
@@ -511,6 +557,59 @@ pub fn history_from_log(store: &ShiftStore, agent: &AgentId) -> Vec<ChatMessage>
     out
 }
 
+const FULL_HISTORY_TOKENS: usize = 6_000;
+const RECENT_HISTORY_TOKENS: usize = 3_000;
+
+fn message_tokens(message: &ChatMessage) -> usize {
+    let calls = message.tool_calls.as_ref().map(|calls| calls.iter().map(|call| crate::prompt::tokens(&call.arguments.to_string())).sum::<usize>()).unwrap_or(0);
+    crate::prompt::tokens(&message.content) + calls + 2
+}
+
+fn tool_pairs_valid(messages: &[ChatMessage]) -> bool {
+    let mut index = 0;
+    while index < messages.len() {
+        let message = &messages[index];
+        if message.role == "tool" {
+            return false;
+        }
+        let calls = message.tool_calls.as_deref().unwrap_or(&[]);
+        for call in calls {
+            index += 1;
+            if messages.get(index).is_none_or(|result| result.role != "tool" || result.tool_call_id.as_deref() != Some(call.id.as_str())) {
+                return false;
+            }
+        }
+        index += 1;
+    }
+    true
+}
+
+fn compact_history(store: &ShiftStore, history: Vec<ChatMessage>) -> Vec<ChatMessage> {
+    if history.iter().map(message_tokens).sum::<usize>() <= FULL_HISTORY_TOKENS {
+        return history;
+    }
+    let resume = crate::memory::build_digest(store, &Secrets::default())
+        .map(|digest| crate::memory::resume_capsule(&digest, crate::memory::RESUME_TOKENS))
+        .unwrap_or_else(|_| "# Resume\n\nOlder turns were omitted. Read the shift digest for evidence.\n".into());
+    let mut start = history.len();
+    let mut used = 0;
+    while start > 0 {
+        let cost = message_tokens(&history[start - 1]);
+        if used + cost > RECENT_HISTORY_TOKENS {
+            break;
+        }
+        used += cost;
+        start -= 1;
+    }
+    while start > 0 && start < history.len() && history[start].role != "user" {
+        start -= 1;
+    }
+    let mut compact = vec![ChatMessage::user(format!("Earlier direct-thread context. Stable rules remain in the system prompt.\n\n{resume}"))];
+    compact.extend(history.into_iter().skip(start));
+    debug_assert!(tool_pairs_valid(&compact), "compaction must retain every assistant tool result");
+    compact
+}
+
 /// A call id made safe for a file name.
 fn safe_name(call_id: &str) -> String {
     let name: String = call_id.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' }).collect();
@@ -531,32 +630,41 @@ pub async fn record(store: Arc<ShiftStore>, secrets: Secrets, rx: broadcast::Rec
     record_until(store, secrets, rx, CancellationToken::new()).await
 }
 
-/// The same recorder, until `stop` is cancelled. A shift the boss left behind
-/// stops taking events the moment he leaves it.
+/// The same recorder, until `stop` is cancelled. Cancellation drains events
+/// already queued before the writer closes.
 pub async fn record_until(
     store: Arc<ShiftStore>,
     secrets: Secrets,
     mut rx: broadcast::Receiver<Arc<Event>>,
     stop: CancellationToken,
 ) {
+    fn persist(store: &ShiftStore, secrets: &Secrets, event: Arc<Event>) {
+        if event.is_live_only() {
+            return;
+        }
+        let Ok(mut value) = serde_json::to_value(event.as_ref()) else { return };
+        redact_value(&mut value, secrets);
+        if let Err(e) = store.append_json(value) {
+            tracing::error!("could not persist an event, {e}");
+        }
+    }
+
     loop {
         let got = tokio::select! {
             _ = stop.cancelled() => break,
             got = rx.recv() => got,
         };
         match got {
-            Ok(event) => {
-                if event.is_live_only() {
-                    continue;
-                }
-                let Ok(mut value) = serde_json::to_value(event.as_ref()) else { continue };
-                redact_value(&mut value, &secrets);
-                if let Err(e) = store.append_json(value) {
-                    tracing::error!("could not persist an event, {e}");
-                }
-            }
+            Ok(event) => persist(&store, &secrets, event),
             Err(broadcast::error::RecvError::Lagged(skipped)) => tracing::warn!("the recorder fell behind by {skipped} events"),
-            Err(broadcast::error::RecvError::Closed) => break,
+            Err(broadcast::error::RecvError::Closed) => return,
+        }
+    }
+    loop {
+        match rx.try_recv() {
+            Ok(event) => persist(&store, &secrets, event),
+            Err(broadcast::error::TryRecvError::Lagged(skipped)) => tracing::warn!("the recorder fell behind by {skipped} events"),
+            Err(broadcast::error::TryRecvError::Empty | broadcast::error::TryRecvError::Closed) => break,
         }
     }
 }
@@ -593,19 +701,19 @@ mod tests {
     fn a_new_message_leaves_the_reasoning_of_earlier_turns_out() {
         let dir = tempfile::tempdir().unwrap();
         let store = ShiftStore::create(dir.path(), std::path::Path::new("/tmp")).unwrap();
-        let kim = AgentId::from("kim");
+        let chuma = AgentId::from("chuma");
         let say = |reasoning: &str, text: &str, calls: Vec<ToolCallRec>, stop| {
             store
-                .append(&Event::Assistant { id: new_id("a"), agent: kim.clone(), model: "glm-5.4".into(), reasoning: reasoning.into(), text: text.into(), tool_calls: calls, usage: Usage::default(), stop })
+                .append(&Event::Assistant { id: new_id("a"), agent: chuma.clone(), model: "glm-5.4".into(), reasoning: reasoning.into(), text: text.into(), tool_calls: calls, usage: Usage::default(), stop })
                 .unwrap();
         };
-        store.append(&Event::User { id: "1".into(), agent: kim.clone(), text: "read the brief".into(), shown: None }).unwrap();
+        store.append(&Event::User { id: "1".into(), agent: chuma.clone(), text: "read the brief".into(), shown: None }).unwrap();
         say("which files", "", vec![ToolCallRec { id: "call_1".into(), tool: "read".into(), arguments: serde_json::json!({}) }], StopReason::ToolCalls);
         std::fs::create_dir_all(store.dir.join("tools")).unwrap();
         std::fs::write(store.dir.join("tools").join("call_1.txt"), "the brief").unwrap();
         say("now the answer", "{\"goal\": \"x\"}", vec![], StopReason::Stop);
 
-        let history = history_from_log(&store, &kim);
+        let history = history_from_log(&store, &chuma);
         let roles: Vec<&str> = history.iter().map(|m| m.role.as_str()).collect();
         assert_eq!(roles, ["user", "assistant", "tool", "assistant"]);
         // Live, GLM answered an empty turn when an old tool loop came back with its reasoning.
@@ -613,6 +721,57 @@ mod tests {
         assert_eq!(history[1].tool_calls.as_ref().map(Vec::len), Some(1), "the calls stay, so every result has its question");
         assert_eq!(history[2].tool_call_id.as_deref(), Some("call_1"));
         assert_eq!(history[3].content, "{\"goal\": \"x\"}");
+    }
+
+    #[tokio::test]
+    async fn recorder_cancellation_drains_queued_events() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(ShiftStore::create(dir.path(), std::path::Path::new("/tmp")).unwrap());
+        let bus = Bus::new();
+        let stop = CancellationToken::new();
+        let recorder = tokio::spawn(record_until(store.clone(), Secrets::default(), bus.subscribe(), stop.clone()));
+        for index in 0..20 {
+            bus.publish(Event::Notice { text: format!("queued {index}") });
+        }
+        stop.cancel();
+        recorder.await.unwrap();
+        assert_eq!(store.load().iter().filter(|event| matches!(event, Event::Notice { .. })).count(), 20);
+    }
+
+    #[test]
+    fn long_direct_history_compacts_without_breaking_tool_pairs() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ShiftStore::create(dir.path(), std::path::Path::new("/tmp")).unwrap();
+        let agent = AgentId::from("c-001");
+        for index in 0..20 {
+            store.append(&Event::User { id: format!("u{index}"), agent: agent.clone(), text: format!("request {index} {}", "detail ".repeat(300)), shown: None }).unwrap();
+            store.append(&Event::Question { id: format!("q{index}"), agent: agent.clone(), ask: format!("question {index}"), default: "default".into() }).unwrap();
+            if index == 19 {
+                store.append(&Event::Assistant {
+                    id: "last".into(),
+                    agent: agent.clone(),
+                    model: "test".into(),
+                    reasoning: String::new(),
+                    text: "Calling the final tool".into(),
+                    tool_calls: vec![ToolCallRec { id: "final-call".into(), tool: "read".into(), arguments: serde_json::json!({"path": "final.txt"}) }],
+                    usage: Usage::default(),
+                    stop: StopReason::ToolCalls,
+                }).unwrap();
+            } else {
+                store.append(&Event::Assistant { id: format!("a{index}"), agent: agent.clone(), model: "test".into(), reasoning: String::new(), text: format!("answer {index}"), tool_calls: vec![], usage: Usage::default(), stop: StopReason::Stop }).unwrap();
+            }
+        }
+        std::fs::create_dir_all(store.dir.join("tools")).unwrap();
+        std::fs::write(store.dir.join("tools/final-call.txt"), "final tool output").unwrap();
+        let history = history_from_log(&store, &agent);
+        assert!(history.len() < 45);
+        assert!(history[0].content.contains("# Resume"));
+        assert!(history[0].content.contains("question 0"));
+        assert!(history.iter().any(|message| message.content == "final tool output"));
+        assert!(tool_pairs_valid(&history));
+        assert!(history.iter().all(|message| message.reasoning_content.is_none()));
+        let resume_tokens = crate::prompt::tokens(&history[0].content);
+        assert!(resume_tokens <= crate::memory::RESUME_TOKENS + 60);
     }
 
     #[test]

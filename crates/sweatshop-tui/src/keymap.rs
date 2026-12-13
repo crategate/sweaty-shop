@@ -1,5 +1,5 @@
 //! The keymap. Data, not code. The cheatsheet is generated from it, so the two
-//! cannot drift. [shelf: .agents/views-and-hotkeys]
+//! cannot drift. [shelf: sweaty-shop/manual/views-and-hotkeys]
 
 use std::collections::HashMap;
 
@@ -34,7 +34,7 @@ impl Section {
             Section::Micromanage => "MICROMANAGE",
             Section::Tray => "TRAY, sign-offs waiting",
             Section::Workorder => "WORK ORDER",
-            Section::Clarity => "CLARITY, questions from Kim",
+            Section::Clarity => "CLARITY, questions from Chuma",
         }
     }
 }
@@ -67,6 +67,7 @@ pub enum Action {
     WorkOrder,
     Plan,
     Clarity,
+    WorkerQuestions,
     Settings,
     MergeUnit,
     ResumeSwarm,
@@ -172,6 +173,7 @@ impl Action {
             "Reject" => Reject,
             "Plan" => Plan,
             "Clarity" => Clarity,
+            "WorkerQuestions" => WorkerQuestions,
             "Settings" => Settings,
             "MergeUnit" => MergeUnit,
             "ResumeSwarm" => ResumeSwarm,
@@ -382,7 +384,7 @@ mod tests {
     #[test]
     fn the_default_keymap_loads_and_chords_match() {
         let map = keymap();
-        assert_eq!(map.section(Section::Normal).iter().filter(|c| c.keys.len() > 1).count(), 12, "g g, y y, and the ten leader chords");
+        assert_eq!(map.section(Section::Normal).iter().filter(|c| c.keys.len() > 1).count(), 13, "g g, y y, and the eleven leader chords");
         assert!(matches!(map.match_chord(Section::Normal, &[Key::Char(' ')]), Match::Pending(hints) if hints.iter().any(|(k, _)| k == "c")));
         assert!(matches!(map.match_chord(Section::Normal, &[Key::Char(' '), Key::Char('c')]), Match::Hit(c) if c.action == Action::Catwalk));
         assert!(matches!(map.match_chord(Section::Normal, &[Key::Char('g')]), Match::Pending(_)));

@@ -110,6 +110,26 @@ extract = 0.86
 write = 0.78
 
 [[models]]
+id = "k3.1-pro"
+default_effort = "high"
+
+[models.pass]
+intake = 0.90
+plan = 0.92
+code = 0.88
+code_small = 0.85
+review = 0.88
+test = 0.85
+verify = 0.90
+design = 0.88
+security = 0.90
+research = 0.90
+summarize = 0.85
+classify = 0.88
+extract = 0.85
+write = 0.85
+
+[[models]]
 id = "kimi-k3.1-pro"
 default_effort = "high"
 

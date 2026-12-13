@@ -8,6 +8,9 @@ max_parallel = 4               # contractors running at once
 failover = true                # move work to the other subscription when a window empties
 reduce_motion = false          # every fade becomes a plain step
 
+[staff]
+books = ["staff"]            # shelf-relative roster books. [] = contractors only
+
 [agent]
 max_turns = 12                 # per unit run
 overrun_ratio = 1.5            # flag when credits pass estimate times this

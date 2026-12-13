@@ -1,5 +1,5 @@
 //! Regex search across the project. Lexical, no embeddings. Respects gitignore.
-//! [shelf: .agents/determinism]
+//! [shelf: sweaty-shop/manual/determinism]
 
 use serde_json::{json, Value};
 

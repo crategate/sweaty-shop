@@ -1,3 +1,9 @@
+---
+name: principles
+description: The eleven principles, what each one forces, and the shop vocabulary. Use when a decision needs a principle behind it or a term needs its exact meaning.
+verified: 2026-12-12
+---
+
 # Principles
 
 The boss set these on 2026-12-11. Each one forces a mechanism. None is decoration.
@@ -12,8 +18,8 @@ The boss set these on 2026-12-11. Each one forces a mechanism. None is decoratio
 | 6 | **Hands off the keyboard** | In INSERT, no async event changes the mode, moves focus, drops or rebinds a key, or covers the composer. See `views-and-hotkeys.md`. |
 | 7 | **Spend is approved, then hands off** | Nothing runs outside an approved budget. Inside an approved work order agents never prompt. See `work-modes.md`. |
 | 8 | **Context is a budget** | Only relevant context loads, in layers, on demand. Every prompt is metered. See `context-rules.md`. |
-| 9 | **Attention is earned** | Motion and flash only where something changed. The rest is still and dim. See `views-and-hotkeys.md`. |
-| 10 | **Cutthroat on waste** | Loops that stop progressing get stopped. Every budget has a ceiling. Kim owns this. |
+| 9 | **Attention is earned** | Motion and flash only where something changed. The rest is still and dim. See `attention-and-motion.md`. |
+| 10 | **Cutthroat on waste** | Loops that stop progressing get stopped. Every budget has a ceiling. Chuma owns this. |
 | 11 | **Reversible and named** | Checkpoints per unit, append-only event log, profiles and keymaps are data files. Names are literal in the UI and config. |
 
 ## What the boss corrected
@@ -33,9 +39,10 @@ Every term is literal in the UI and in the config.
 | Contractor | Nameless agent, badge `C-001` up, no persona. Most of the work |
 | Shift | One session. Persisted, resumable |
 | Unit | One small piece of work with one outcome and one check |
-| Work Order | Kim's plan. A list of units with dependencies |
+| Work Order | Chuma's plan. A list of units with dependencies |
 | Budget Card | The price of a Work Order, in credits, before approval |
 | Sign-off tray | Where permission requests wait for the boss |
+| Asking | An agent raised a question mid-work and went on with its default. Nothing waits on it |
 | Timecard | Tokens in, tokens out, elapsed time, per agent |
 | Shop Floor | The right gutter. One row per agent |
 | Desk | The main conversation area |
@@ -44,5 +51,7 @@ Every term is literal in the UI and in the config.
 | Sweat | Reasoning effort. `low`, `high`, `max` |
 | Night shift | Off-peak hours, half credits on Z.ai |
 | Bookshelf | The library of books the agents read from |
+| Guide | A profile's own chapter on the shelf. How that member works, delegates, and hands off. Opened, never loaded |
+| Journal | The rolling record of shifts, written from the logs by a script. Read when a task needs history |
 
 Sources. [shelf: sweaty-shop/decisions/sweaty-shop-design-principles], [shelf: kev/working-rules/kev-rejected-jev-at-sweaty-shop-kickoff] for the right-sized instinct.

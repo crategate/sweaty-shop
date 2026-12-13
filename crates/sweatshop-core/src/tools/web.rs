@@ -1,5 +1,5 @@
 //! Web tools. Everything a page or a search gives back is scrubbed and capped
-//! before the model sees it. [shelf: .agents/web-tools]
+//! before the model sees it. [shelf: sweaty-shop/manual/web-tools]
 
 use std::sync::Arc;
 

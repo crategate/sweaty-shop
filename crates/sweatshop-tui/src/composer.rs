@@ -1,6 +1,6 @@
 //! The composer. Multi-line text with a cursor, full undo, and a save on every
 //! change. Nothing in here knows about events. Only a key moves it.
-//! [shelf: .agents/views-and-hotkeys]
+//! [shelf: sweaty-shop/manual/views-and-hotkeys]
 
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;

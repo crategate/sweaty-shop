@@ -1,7 +1,7 @@
 //! The router. A pure function. It picks the model and the effort for one unit
 //! from the kind, the size, the priors, the results ledger, and what is left of
 //! each provider's window. No profile owns a model.
-//! [shelf: .agents/staff-and-routing]
+//! [shelf: sweaty-shop/manual/router]
 
 use std::collections::HashMap;
 
@@ -102,8 +102,16 @@ pub struct Outcome {
     pub usage: Usage,
     pub charge: Charge,
     pub persona: f64,
+    #[serde(default)]
+    pub check_kind: String,
+    #[serde(default = "first_attempt")]
+    pub attempt: u32,
     /// The check passed on the first attempt.
     pub passed: bool,
+}
+
+fn first_attempt() -> u32 {
+    1
 }
 
 /// Predicted pass for a model on a kind. None until the ledger has enough.
@@ -336,7 +344,22 @@ mod tests {
     }
 
     fn catalog() -> Catalog {
-        Catalog::load(&Paths::detect()).unwrap()
+        let mut catalog = Catalog::load(&Paths::detect()).unwrap();
+        catalog.models.retain(|model| model.provider != "kimi-code");
+        catalog
+    }
+
+    #[test]
+    fn kimi_code_is_a_subscription_candidate_and_can_be_blocked() {
+        let (rules, catalog) = (rules(), Catalog::load(&Paths::detect()).unwrap());
+        let (spent, blocked) = (HashMap::new(), Vec::new());
+        let pick = route(&rules, &catalog, &[], &ask("plan", Size::L, &spent, &blocked)).unwrap();
+        assert_eq!((pick.model.as_str(), pick.effort.as_str()), ("k3.1-pro", "high"));
+        assert_eq!(pick.charge, Charge::credits(1.0));
+        assert!(!pick.flags.contains(&Flag::Money));
+        let blocked = vec!["kimi-code".to_string()];
+        let pick = route(&rules, &catalog, &[], &ask("plan", Size::L, &spent, &blocked)).unwrap();
+        assert_eq!(pick.model, "glm-5.4");
     }
 
     fn ask<'a>(kind: &'a str, size: Size, spent: &'a HashMap<String, Charge>, blocked: &'a [String]) -> Ask<'a> {
@@ -395,6 +418,8 @@ mod tests {
                 usage: Usage::default(),
                 charge: Charge::default(),
                 persona: 0.0,
+                check_kind: "command".into(),
+                attempt: 1,
                 passed: false,
             })
             .collect();

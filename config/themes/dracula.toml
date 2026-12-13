@@ -17,6 +17,7 @@ warn = "#ffb86c"
 wait = "#f1fa8c"
 ok = "#50fa7b"
 running = "#8be9fd"
+ask = "#bd93f9"               # a raised question
 
 mode_normal_fg = "#282a36"
 mode_normal_bg = "#f8f8f2"

@@ -21,6 +21,7 @@ use crate::shift::ShiftStore;
 
 pub mod bash;
 pub mod fs;
+pub mod question;
 pub mod search;
 pub mod shelf;
 pub mod web;
@@ -150,6 +151,8 @@ pub fn for_capabilities(caps: &[String]) -> Vec<Arc<dyn Tool>> {
             tools.push(t);
         }
     }
+    // Every agent can raise a question. It is not a power over anything.
+    tools.push(Arc::new(question::Question));
     tools
 }
 
@@ -385,6 +388,15 @@ mod tests {
         for fine in ["src/main.rs", "environment.md", "keynote.txt", ".envrc.d/keep"] {
             assert!(!is_credential_file(Path::new(fine)), "{fine}");
         }
+    }
+
+    #[test]
+    fn every_agent_can_raise_a_question_and_nothing_else_comes_free() {
+        let names = |caps: &[&str]| specs(&for_capabilities(&caps.iter().map(|c| c.to_string()).collect::<Vec<_>>())).into_iter().map(|s| s.name).collect::<Vec<_>>();
+        assert_eq!(names(&[]), ["question"], "a profile with no capabilities can still ask");
+        let full = names(&["read", "search", "write", "shell", "bookshelf", "web", "jev"]);
+        assert_eq!(full.iter().filter(|n| *n == "question").count(), 1);
+        assert_eq!(full.last().unwrap(), "question", "it sits last, so nothing else moves");
     }
 
     #[test]

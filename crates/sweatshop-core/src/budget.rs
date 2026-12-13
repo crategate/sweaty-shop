@@ -1,5 +1,5 @@
 //! Budget. The usage ledger lands first, because every later piece reads it.
-//! Estimates and the Budget Card are built on top. [shelf: .agents/budget]
+//! Estimates and the Budget Card are built on top. [shelf: sweaty-shop/manual/budget]
 
 use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
@@ -320,7 +320,7 @@ mod tests {
         let paths = crate::config::Paths { data_dir: dir.path().to_path_buf(), ..crate::config::Paths::detect() };
         let results = ResultsLedger::open(&paths).unwrap();
         assert!(results.all().is_empty());
-        results.append(&Outcome { ts: "2026-12-14T08:00:00Z".into(), shift: "s".into(), unit: "u".into(), kind: "code".into(), model: "glm-5.4".into(), effort: "high".into(), usage: usage(100, 10), charge: Charge::credits(1.0), persona: 0.0, passed: true });
+        results.append(&Outcome { ts: "2026-12-14T08:00:00Z".into(), shift: "s".into(), unit: "u".into(), kind: "code".into(), model: "glm-5.4".into(), effort: "high".into(), usage: usage(100, 10), charge: Charge::credits(1.0), persona: 0.0, check_kind: "command".into(), attempt: 1, passed: true });
         assert_eq!(results.all().len(), 1);
         assert!(results.all()[0].passed);
     }

@@ -1,3 +1,9 @@
+---
+name: writing-rules
+description: The boss's writing rules and the check before handing over prose. Use when writing anything the boss reads.
+verified: 2026-12-12
+---
+
 # Writing Rules
 
 Anything written for the boss. Docs, commit messages, reports, plans, anything he reads.

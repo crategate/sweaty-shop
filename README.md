@@ -1,12 +1,13 @@
 # Sweaty Shop
 
-A local first, keyboard only, vim mode agent harness in Rust. You are the boss of a shop. Staff profiles and nameless contractors do the work. Kim, the foreman, turns a brief into a plan, prices it, and runs it.
+A local first, keyboard only, vim mode agent harness in Rust. You are the boss of a shop. Staff profiles and nameless contractors do the work. Chuma, the foreman, turns a brief into a plan, prices it, and runs it.
 
 - Headless core, thin ratatui client
 - Three views. Desk, Catwalk, Micromanage
 - Plan mode with a Budget Card, goal mode with stop rules, parallel work in git worktrees
 - Routing per unit from a results ledger. No profile owns a model
-- Reads the [bookshelf](../bookshelf), a library of books with contents pages, so only the relevant pieces load
+- Reads the [bookshelf](../bookshelf), a library of books with contents pages, so only the relevant pieces load. Its manual publishes there, and every shift is journaled into it
+- Optional named staff live in `../bookshelf/staff/<id>/`, with a profile and a guide. An empty roster runs contractors only
 
 ## Run
 
@@ -19,7 +20,7 @@ cargo run -- keys            # the hotkey cheatsheet
 
 ## Configure
 
-Defaults ship in `config/` and `staff/`. Overrides go in `~/.config/sweatshop/`. Keys go in `~/.config/llm/api-keys.env` and nowhere else.
+Defaults ship in `config/`. Overrides go in `~/.config/sweatshop/`. `[staff] books` names roster books relative to the bookshelf; `[]` runs contractors only. Keys go in `~/.config/llm/api-keys.env` and nowhere else.
 
 Agents working in this repo start at `AGENTS.md`.
 

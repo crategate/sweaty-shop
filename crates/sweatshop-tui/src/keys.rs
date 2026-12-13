@@ -1,5 +1,5 @@
 //! Keys and chords. One physical press is one input. Releases never count.
-//! [shelf: .agents/views-and-hotkeys]
+//! [shelf: sweaty-shop/manual/views-and-hotkeys]
 
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 

@@ -1,7 +1,7 @@
 //! The Bookshelf loader. Catalog, then one contents page, then one piece.
 //! Only matched pieces ever load. Lexical search, no embeddings, so the same
 //! query always gives the same ranking.
-//! [shelf: .agents/bookshelf] [shelf: kev/working-rules/token-efficient-agent-context]
+//! [shelf: sweaty-shop/manual/bookshelf] [shelf: kev/working-rules/token-efficient-agent-context]
 
 use std::path::{Path, PathBuf};
 
@@ -29,6 +29,9 @@ pub struct Piece {
     /// `verified:` from the front matter, when the piece carries a date.
     pub verified: Option<String>,
     pub private: bool,
+    /// False when the front matter says `inject: never`. A journal is found by
+    /// search and read on demand. It never rides into a prompt on a word match.
+    pub inject: bool,
     kind: Kind,
     body: String,
     body_lower: String,
@@ -80,6 +83,7 @@ impl Shelf {
                 description: meta.get("description").cloned().unwrap_or_default(),
                 verified: meta.get("verified").cloned(),
                 private: private_here,
+                inject: !meta.get("inject").is_some_and(|v| v.trim() == "never"),
                 kind,
                 body_lower: scored.to_lowercase(),
                 body,
@@ -189,16 +193,15 @@ impl Shelf {
         hits
     }
 
-    /// The top pieces for a prompt, best first. What gets injected.
+    /// The top pieces for a prompt, best first. What gets injected. A piece that
+    /// said `inject: never` is skipped, and the search widens so it costs no slot.
     pub fn top(&self, query: &str, count: usize) -> Vec<(String, String)> {
-        self.search(query, count)
+        self.search(query, count * 4)
             .into_iter()
-            .filter_map(|hit| {
-                self.pieces
-                    .iter()
-                    .find(|p| p.path == hit.path)
-                    .map(|p| (p.path.clone(), cap(&strip_frontmatter(&p.body), INJECT_CHARS)))
-            })
+            .filter_map(|hit| self.pieces.iter().find(|p| p.path == hit.path))
+            .filter(|p| p.inject)
+            .take(count)
+            .map(|p| (p.path.clone(), cap(&strip_frontmatter(&p.body), INJECT_CHARS)))
             .collect()
     }
 
@@ -390,6 +393,28 @@ mod tests {
         shelf.set_private(true);
         assert_eq!(shelf.search("salary offer numbers", 10)[0].path, "jobhunt/chapter/offer.md");
         assert!(shelf.read("jobhunt/chapter/offer.md").unwrap().contains("Salary numbers"));
+    }
+
+    #[test]
+    fn a_piece_that_said_inject_never_is_found_and_read_and_never_injected() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        std::fs::create_dir_all(root.join("sweaty-shop/journal")).unwrap();
+        std::fs::create_dir_all(root.join("harness")).unwrap();
+        std::fs::write(
+            root.join("sweaty-shop/journal/2026-12.md"),
+            "---\nname: journal-2026-12\ndescription: The shifts of December. Use when a task needs the history of the stop rules.\ninject: never\n---\n\n# Journal\n\nstop rules, stop rules, stop rules.\n",
+        )
+        .unwrap();
+        std::fs::write(root.join("harness/loops.md"), "---\nname: loops\ndescription: Loop hygiene.\n---\n\nThree turns with no progress means stop.\n").unwrap();
+        let shelf = Shelf::load(root, false);
+
+        // The journal outranks the rule on a word match.
+        assert_eq!(shelf.search("stop rules", 5)[0].path, "sweaty-shop/journal/2026-12.md");
+        assert!(shelf.read("sweaty-shop/journal/2026-12.md").unwrap().starts_with("# Journal"), "and it is still read on demand");
+        // And it never rides into a prompt, nor costs the rule its slot.
+        let top = shelf.top("stop rules", 3);
+        assert_eq!(top.iter().map(|(path, _)| path.as_str()).collect::<Vec<_>>(), ["harness/loops.md"]);
     }
 
     #[test]

@@ -1,6 +1,6 @@
 //! Three popups over the body of the Desk. The work order, the clarity gate,
 //! and the settings. Each opens on a key and never by itself, and none of them
-//! ever reaches the composer. [shelf: .agents/views-and-hotkeys]
+//! ever reaches the composer. [shelf: sweaty-shop/manual/views-and-hotkeys]
 
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Style};
@@ -8,7 +8,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block as Panel, Clear, Paragraph};
 use ratatui::Frame;
 use sweatshop_core::budget::Card;
-use sweatshop_core::kim::Proposal;
+use sweatshop_core::planning::Proposal;
 use sweatshop_core::workorder::{Ceiling, Plan, Stage, State, Status};
 
 use crate::keymap::{Action, Section};
@@ -292,6 +292,30 @@ pub fn clarity(frame: &mut Frame, room: Rect, boss: &Boss, live: &Live, t: &Them
         rows.extend(text(&format!("default  {}", question.default), width, fg(t.dim), "    ", "    ").into_iter().map(|line| (line, Some(index))));
     }
     render(frame, inner, &rows, boss.clarity_cursor.min(intake.open().len().saturating_sub(1)), t);
+}
+
+pub fn worker_questions(frame: &mut Frame, room: Rect, boss: &Boss, live: &Live, t: &Theme) {
+    let open: Vec<_> = live.unresolved_questions().collect();
+    let key = |action| keys(&boss.keymap, Section::Clarity, action);
+    let footer = format!(" {} take default   {} write answer   j k question   Esc close ", key(Action::AcceptDefaults), key(Action::Reply));
+    let title = format!(" Worker questions, {} unresolved ", open.len());
+    let area = full_box(frame, room, t, Line::styled(title, fg(t.heading)), Some(Line::styled(footer, fg(t.dim)).right_aligned()));
+    let inner = inside(area);
+    if inner.width < 8 || inner.height < 2 {
+        return;
+    }
+    let width = inner.width as usize;
+    let mut rows = Vec::new();
+    rows.extend(text("Answers apply to later runs and debriefs. Active workers keep their stated defaults.", width, fg(t.dim), "  ", "  ").into_iter().map(|line| (line, None)));
+    rows.push((Line::from(""), None));
+    for (index, question) in open.iter().enumerate() {
+        rows.extend(text(&question.ask, width, fg(t.text), &format!("{}  ", question.id), "    ").into_iter().map(|line| (line, Some(index))));
+        rows.extend(text(&format!("default  {}", question.default), width, fg(t.dim), "    ", "    ").into_iter().map(|line| (line, Some(index))));
+    }
+    if let Some((id, buffer)) = &boss.question_answer {
+        rows.extend(text(&format!("Answer {id}. Enter saves; Esc cancels. {}", buffer.text), width, fg(t.ask), "  ", "  ").into_iter().map(|line| (line, None)));
+    }
+    render(frame, inner, &rows, boss.questions_cursor.min(open.len().saturating_sub(1)), t);
 }
 
 // ---- the settings ----

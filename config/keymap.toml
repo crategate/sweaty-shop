@@ -160,6 +160,12 @@ desc = "answer the questions on a brief"
 group = "Act"
 
 [[normal]]
+keys = "<Space> Q"
+action = "WorkerQuestions"
+desc = "answer questions raised during work"
+group = "Act"
+
+[[normal]]
 keys = "<Space> ,"
 action = "Settings"
 desc = "settings and API keys"
@@ -584,7 +590,7 @@ action = "Close"
 desc = "close"
 group = "Act"
 
-# ---- CLARITY, questions on a brief, each with Kim's default ----
+# ---- CLARITY, questions on a brief, each with Chuma's default ----
 [[clarity]]
 keys = "j"
 action = "Down"

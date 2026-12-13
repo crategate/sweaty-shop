@@ -1,9 +1,9 @@
-//! Kim. The clarity gate and the plan writer.
+//! Chuma. The clarity gate and the plan writer.
 //!
 //! His calls are plain agent runs, metered and watched like any other. What he
 //! hands back is JSON, and the harness reads it with a parser. The gate itself
 //! is a rule. An intake passes when it has no open questions, and nothing is
-//! priced before that. [shelf: .agents/work-modes] [shelf: .agents/determinism]
+//! priced before that. [shelf: sweaty-shop/manual/work-modes] [shelf: sweaty-shop/manual/determinism]
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -30,9 +30,9 @@ pub const PLAN: &str = "plan";
 pub const REVIEW: &str = "review";
 pub const AUDIT: &str = "security";
 const VERIFY: &str = "verify";
-/// Rounds of questions before Kim closes the rest with his defaults and says so.
+/// Rounds of questions before Chuma closes the rest with his defaults and says so.
 pub const MAX_ROUNDS: u8 = 4;
-/// Rounds a goal gets before the loop is named and Kim stops.
+/// Rounds a goal gets before the loop is named and Chuma stops.
 pub const GOAL_ROUNDS: u8 = 3;
 
 /// Programs a done check may start with to be the goal's own check.
@@ -42,7 +42,7 @@ const PROGRAMS: &[&str] = &["cargo", "npm", "pnpm", "yarn", "python3", "python",
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Goal {
     pub objective: String,
-    /// What Kim reads on the next round. The objective, and what the last round left.
+    /// What Chuma reads on the next round. The objective, and what the last round left.
     pub brief: String,
     /// The command anyone can run to tell the whole goal is finished.
     pub check: Option<crate::workorder::Check>,
@@ -83,7 +83,7 @@ impl Goal {
         Goal { brief: objective.clone(), objective, check: None, ceiling: Ceiling::default(), round: 0, spent: Charge::default(), status: GoalStatus::Planning, note: None }
     }
 
-    /// The goal's check, when Kim wrote one as the first done check.
+    /// The goal's check, when Chuma wrote one as the first done check.
     pub fn take_check(intake: &Intake) -> Option<crate::workorder::Check> {
         let mut words = intake.done_checks.first()?.split_whitespace();
         let program = words.next()?;
@@ -153,7 +153,7 @@ pub struct Intake {
 pub struct Question {
     pub id: String,
     pub ask: String,
-    /// Kim's own answer, used when the boss says nothing.
+    /// Chuma's own answer, used when the boss says nothing.
     pub default: String,
     /// The boss's answer, once he gave one.
     #[serde(default)]
@@ -210,7 +210,7 @@ pub fn gate(intake: &Intake, round: u8) -> Gate {
 
 /// Read the boss's reply against the questions. It is the template with his
 /// words after the colons. An empty answer is the default. None when he wrote
-/// something else, and then Kim has to read it.
+/// something else, and then Chuma has to read it.
 pub fn parse_reply(text: &str, intake: &Intake) -> Option<Intake> {
     let mut answers: Vec<(String, String)> = Vec::new();
     let mut open: Option<usize> = None;
@@ -249,7 +249,7 @@ pub fn parse_reply(text: &str, intake: &Intake) -> Option<Intake> {
     Some(next)
 }
 
-// ---- the JSON Kim sends ----
+// ---- the JSON Chuma sends ----
 
 /// The first JSON value in a reply, wherever the model put it.
 pub fn parse_json<T: serde::de::DeserializeOwned>(text: &str) -> Result<T, String> {
@@ -317,12 +317,13 @@ pub fn tidy_order(order: &mut WorkOrder) {
             }
             crate::workorder::Check::Judge { criterion } => fold(criterion),
         }
-        for text in unit.files.iter_mut().chain(unit.depends_on.iter_mut()) {
+        for text in unit.files.iter_mut().chain(unit.depends_on.iter_mut()).chain(unit.context.pieces.iter_mut()).chain(unit.context.skills.iter_mut()).chain(unit.context.dependencies.iter_mut()).chain(unit.context.files.iter_mut()) {
             fold(text);
         }
         unit.files.retain(|file| !file.is_empty());
         unit.depends_on.retain(|dep| !dep.is_empty());
         unit.depends_on.iter_mut().for_each(|dep| *dep = dep.to_ascii_lowercase());
+        unit.context.dependencies.iter_mut().for_each(|dep| *dep = dep.to_ascii_lowercase());
     }
 }
 
@@ -397,7 +398,8 @@ const ORDER_SHAPE: &str = r#"{
     "persona": 0.0,
     "lead": "grace",
     "polish": false,
-    "sensitive": false
+    "sensitive": false,
+    "context": {"pieces": [], "skills": [], "dependencies": [], "files": [], "max_tokens": 2000}
   }],
   "merge": "ask",
   "risks": ["one failure mode per line"]
@@ -415,6 +417,7 @@ pub fn plan_prompt(brief: &str, intake: &Intake, rules: &Rules, staff: &Staff) -
          - A check is a command wherever one can exist. {{\"type\": \"judge\", \"criterion\": \"...\"}} is the fallback, only where no command can decide. Every judge check is flagged to the boss.\n\
          - Read the project before you scope files. Each unit lists the files it may touch, and two units that could run side by side never share one.\n\
          - depends_on names the units that must be accepted first. Leave it out when there are none.\n\
+         - context is optional. Name only required bookshelf pieces, skills, reference files, and dependency result manifests. Keep max_tokens at 2000 unless the unit needs less.\n\
          - size is S, M, or L. kinds are {kinds}.\n\
          - The lead accepts a contractor's work before it moves. payroll, one of these: {payroll}.\n\
          - polish is true for a polished feature. Peter tries to break it after the lead.\n\
@@ -452,6 +455,7 @@ pub fn repair_prompt(order: &WorkOrder, report: &Report) -> String {
 pub struct Market<'a> {
     pub catalog: &'a Catalog,
     pub rules: &'a Rules,
+    pub staff: &'a Staff,
     pub results: &'a [Outcome],
     pub ledger: &'a UsageLedger,
     pub spent: &'a HashMap<String, Charge>,
@@ -488,17 +492,18 @@ pub fn price(order: &WorkOrder, market: &Market) -> Result<Vec<Priced>, String> 
         // A review is six turns of reading. Measured, it costs what a medium unit costs.
         lines.push(one(Stage::Lead, REVIEW, Size::M, &unit.lead)?);
         if unit.polish {
-            // Polish is QA, not a first pass. It has its own floor.
-            lines.push(one(Stage::Polish, VERIFY, Size::M, "peter")?);
+            let qa = market.staff.role("qa").ok_or_else(|| format!("unit {} needs a staff profile with role qa", unit.id))?;
+            lines.push(one(Stage::Polish, VERIFY, Size::M, &qa.id)?);
         }
         if unit.sensitive {
-            lines.push(one(Stage::Audit, AUDIT, Size::M, "vex")?);
+            let security = market.staff.role("security").ok_or_else(|| format!("unit {} needs a staff profile with role security", unit.id))?;
+            lines.push(one(Stage::Audit, AUDIT, Size::M, &security.id)?);
         }
     }
     Ok(lines)
 }
 
-/// The ceiling Kim proposes. The estimate times the overrun ratio, a turn count
+/// The ceiling Chuma proposes. The estimate times the overrun ratio, a turn count
 /// that fits two attempts and the gates, and an hour per wave.
 pub fn ceiling(order: &WorkOrder, card: &Card, max_turns: u32, ratio: f64) -> Ceiling {
     let waves = order.waves().len().max(1) as u32;
@@ -527,7 +532,7 @@ pub fn payroll(staff: &Staff) -> Vec<String> {
 
 // ---- the model calls ----
 
-/// One run by Kim, in his own thread. A later round remembers the last.
+/// One run by Chuma, in his own thread. A later round remembers the last.
 async fn run(
     shop: &Arc<AppCtx>,
     store: &Arc<ShiftStore>,
@@ -539,17 +544,20 @@ async fn run(
     max_turns: u32,
     token: CancellationToken,
 ) -> Result<String, String> {
+    let foreman = shop.staff.foreman().ok_or("planning needs a staff profile with role foreman; configure a roster book or use a contractor")?;
+    let foreman_id = foreman.id.clone();
+    let foreman_name = foreman.name.clone();
     let blocked = router::blocked(shop).await;
     let pick = router::pick(shop, kind, Size::L, &blocked, None).ok_or("no model can take the work right now")?;
     let persona = shop.router.kind(kind).map_or(0.0, |k| k.persona);
-    let history = crate::agent::history_from_log(store, &AgentId::from("kim"));
-    let mut last = String::from("he never ran");
+    let history = crate::agent::history_from_log(store, &AgentId::from(foreman_id.as_str()));
+    let mut last = String::from("never ran");
     for attempt in 0..2 {
         // A thinking model can spend its whole output budget before it writes a
         // word. Live, an intake thought for 8,192 tokens and said nothing. One
         // more try, on a short fuse, and the same history as the first.
         let text = if attempt == 0 { task.clone() } else { format!("{task}\n\n{SHORT_FUSE}") };
-        let mut spec = crate::agent::spec_for(shop, &text, Some("kim"), pick.model.clone(), pick.effort.clone(), persona, Some(max_turns), history.clone()).map_err(|e| format!("{e:#}"))?;
+        let mut spec = crate::agent::spec_for(shop, &text, Some(&foreman_id), pick.model.clone(), pick.effort.clone(), persona, Some(max_turns), history.clone()).map_err(|e| format!("{e:#}"))?;
         spec.shown = Some(shown.to_string());
         let summary = crate::agent::run(shop.clone(), store.clone(), bus.clone(), approvals.clone(), spec, token.clone()).await;
         if !summary.reply.trim().is_empty() {
@@ -560,16 +568,16 @@ async fn run(
             break;
         }
         if attempt == 0 {
-            bus.publish(crate::event::Event::Notice { text: format!("Kim {last}. He tries once more on a short fuse") });
+            bus.publish(crate::event::Event::Notice { text: format!("{foreman_name} {last}. Tries once more on a short fuse") });
         }
     }
-    Err(format!("Kim stopped before he answered. {last}"))
+    Err(format!("{foreman_name} stopped before answering. {last}"))
 }
 
 /// What a thinking model is told when it thought past its output and said nothing.
 const SHORT_FUSE: &str = "Your last answer came back empty. You thought past the output limit. Answer now, in the shape asked for, and keep the reasoning to a few sentences before you write it.";
 
-/// Kim reads a brief. `previous` is the intake so far and what the boss said to it.
+/// Chuma reads a brief. `previous` is the intake so far and what the boss said to it.
 pub async fn read(
     shop: &Arc<AppCtx>,
     store: &Arc<ShiftStore>,
@@ -586,7 +594,7 @@ pub async fn read(
     Ok(intake)
 }
 
-/// Kim writes the order. A plan that fails validation gets one repair round,
+/// Chuma writes the order. A plan that fails validation gets one repair round,
 /// in the same thread, with every problem named.
 pub async fn write(
     shop: &Arc<AppCtx>,
@@ -601,7 +609,7 @@ pub async fn write(
     let reply = run(shop, store, bus, approvals.clone(), PLAN, prompt, "write the work order", 12, token.clone()).await?;
     let mut order: WorkOrder = parse_json(&reply)?;
     tidy_order(&mut order);
-    let report = crate::workorder::validate(&order, &shop.router.known(), &payroll(&shop.staff));
+    let report = crate::workorder::validate(&order, &shop.router.known(), &shop.staff);
     if report.is_clear() {
         return Ok(order);
     }
@@ -654,7 +662,7 @@ mod tests {
         assert_eq!(answered.open().len(), 1);
         assert!(answered.questions_text().contains("q2  Which q2?") && answered.questions_text().contains("default  the safe one") && !answered.questions_text().contains("Which q1?"));
         assert_eq!(asked.reply_template(), "q1: \nq2: \nq3: \n");
-        assert_eq!(parse_reply("Do whatever you think is best", &asked), None, "free words go to Kim");
+        assert_eq!(parse_reply("Do whatever you think is best", &asked), None, "free words go to Chuma");
         assert_eq!(parse_reply("Q2: SHOUTED", &asked).unwrap().open_questions[1].answer.as_deref(), Some("SHOUTED"), "the id matches in any case");
     }
 
@@ -707,7 +715,7 @@ mod tests {
     #[test]
     fn the_prompts_carry_the_schema_the_brief_and_the_payroll() {
         let paths = Paths::detect();
-        let staff = Staff::load(&paths).unwrap();
+        let staff = crate::staff::tests::fixture();
         let rules = Rules::load(&paths).unwrap();
         let asked = intake(&["q1"]);
         let first = intake_prompt("Build a parser", None, 0);
@@ -735,9 +743,10 @@ mod tests {
             kind: "code_small".into(),
             size: Size::S,
             persona: 0.0,
-            lead: "kim".into(),
+            lead: "chuma".into(),
             polish,
             sensitive,
+            context: Default::default(),
         }
     }
 
@@ -750,8 +759,8 @@ mod tests {
         HashMap::new()
     }
 
-    fn market<'a>(catalog: &'a Catalog, rules: &'a Rules, ledger: &'a UsageLedger, spent: &'a HashMap<String, Charge>, results: &'a [Outcome]) -> Market<'a> {
-        Market { catalog, rules, results, ledger, spent, blocked: &[], at: Utc::now() }
+    fn market<'a>(catalog: &'a Catalog, rules: &'a Rules, staff: &'a Staff, ledger: &'a UsageLedger, spent: &'a HashMap<String, Charge>, results: &'a [Outcome]) -> Market<'a> {
+        Market { catalog, rules, staff, results, ledger, spent, blocked: &[], at: Utc::now() }
     }
 
     #[test]
@@ -759,7 +768,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (catalog, rules, ledger) = goods(&dir);
         let (spent, results) = (spent(), Vec::new());
-        let market = market(&catalog, &rules, &ledger, &spent, &results);
+        let staff = crate::staff::tests::fixture();
+        let market = market(&catalog, &rules, &staff, &ledger, &spent, &results);
         let order = WorkOrder {
             goal: "g".into(),
             units: vec![unit("plain", false, false), unit("both", true, true)],
@@ -824,11 +834,12 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (catalog, rules, ledger) = goods(&dir);
         let (spent, results) = (spent(), Vec::new());
-        let market = market(&catalog, &rules, &ledger, &spent, &results);
+        let staff = crate::staff::tests::fixture();
+        let market = market(&catalog, &rules, &staff, &ledger, &spent, &results);
         let mut odd = unit("odd", false, false);
         odd.kind = "vibes".into();
         let order = WorkOrder { goal: "g".into(), units: vec![odd], ceiling: Ceiling::default(), merge: Default::default(), risks: vec![] };
         assert!(price(&order, &market).unwrap_err().contains("vibes"));
-        assert_eq!(payroll(&Staff::load(&Paths::detect()).unwrap()).len(), 10);
+        assert_eq!(payroll(&crate::staff::tests::fixture()).len(), 4);
     }
 }

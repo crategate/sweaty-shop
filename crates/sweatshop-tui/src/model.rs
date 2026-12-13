@@ -3,13 +3,13 @@
 //! [`Live`] is everything the stream may append to. [`Boss`] is everything only
 //! a key may change. The reducer takes `&mut Live` and cannot reach the other
 //! half, so hands off the keyboard holds by construction and not by care.
-//! [shelf: .agents/views-and-hotkeys]
+//! [shelf: sweaty-shop/manual/views-and-hotkeys]
 
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
 use sweatshop_core::event::{AgentId, Charge, Event};
-use sweatshop_core::kim::{Goal, Intake, Proposal};
+use sweatshop_core::planning::{Goal, Intake, Proposal};
 use sweatshop_core::tools::HISTORY_BYTES;
 use sweatshop_core::workorder::{Plan, Status as OrderStatus};
 
@@ -76,6 +76,8 @@ pub enum AgentState {
     Idle,
     Running,
     NeedsYou,
+    /// Working, and it raised a question on the way. It went on with its default.
+    Asking,
     Stalled,
     Benched,
     Done,
@@ -88,6 +90,7 @@ impl AgentState {
             AgentState::Idle => "idle",
             AgentState::Running => "running",
             AgentState::NeedsYou => "needs you",
+            AgentState::Asking => "asking",
             AgentState::Stalled => "stalled",
             AgentState::Benched => "benched",
             AgentState::Done => "done",
@@ -98,17 +101,23 @@ impl AgentState {
     pub fn rank(self) -> u8 {
         match self {
             AgentState::NeedsYou => 0,
-            AgentState::Stalled => 1,
-            AgentState::Running => 2,
-            AgentState::Benched => 3,
-            AgentState::Idle => 4,
-            AgentState::Done => 5,
+            AgentState::Asking => 1,
+            AgentState::Stalled => 2,
+            AgentState::Running => 3,
+            AgentState::Benched => 4,
+            AgentState::Idle => 5,
+            AgentState::Done => 6,
         }
     }
 
     /// These move, so the clock runs while any agent is in one.
     pub fn animates(self) -> bool {
-        matches!(self, AgentState::Running | AgentState::NeedsYou | AgentState::Stalled)
+        matches!(self, AgentState::Running | AgentState::NeedsYou | AgentState::Asking | AgentState::Stalled)
+    }
+
+    /// The run has not ended. A question rides on top of the work.
+    pub fn working(self) -> bool {
+        matches!(self, AgentState::Running | AgentState::Asking)
     }
 }
 
@@ -119,6 +128,8 @@ pub enum Block {
     Tool { tool: String, ok: bool, summary: String },
     File { path: String, added: u64, removed: u64 },
     SignOff { id: String, title: String, detail: String, resolved: Option<bool> },
+    /// A question the agent raised, and the default it went on with.
+    Question { ask: String, default: String },
     Note { text: String },
 }
 
@@ -195,7 +206,7 @@ impl Thread {
     }
 
     pub fn is_busy(&self) -> bool {
-        matches!(self.state, AgentState::Running | AgentState::NeedsYou)
+        self.state.working() || self.state == AgentState::NeedsYou
     }
 
     /// Where the display of a reply on its way in starts. Only the tail is ever
@@ -300,9 +311,21 @@ pub struct EditBox {
     pub buffer: Composer,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RaisedQuestion {
+    pub id: String,
+    pub agent: AgentId,
+    pub ask: String,
+    pub default: String,
+    pub answer: Option<String>,
+    pub source: Option<String>,
+    pub resolved_at: Option<String>,
+}
+
 /// Everything the stream is allowed to append to.
 pub struct Live {
     pub threads: Vec<Thread>,
+    pub questions: Vec<RaisedQuestion>,
     pub tray: Vec<SignOffItem>,
     pub notice: Option<(String, Instant)>,
     pub info: Info,
@@ -310,7 +333,7 @@ pub struct Live {
     pub private: bool,
     /// When the last block landed anywhere. Drives the flash.
     pub landed: Option<Instant>,
-    /// Kim's last read of a brief, its questions and his defaults.
+    /// Chuma's last read of a brief, its questions and his defaults.
     pub intake: Option<Intake>,
     /// A plan priced and waiting on the boss.
     pub proposal: Option<Proposal>,
@@ -338,6 +361,10 @@ impl Live {
 
     pub fn anyone_busy(&self) -> bool {
         self.threads.iter().any(Thread::is_busy)
+    }
+
+    pub fn unresolved_questions(&self) -> impl Iterator<Item = &RaisedQuestion> {
+        self.questions.iter().filter(|question| question.answer.is_none())
     }
 
     pub fn animating(&self, now: Instant) -> bool {
@@ -444,10 +471,17 @@ pub fn reduce(live: &mut Live, event: &Event, now: Instant) {
             thread.flags.clear();
         }
         Event::AgentStopped { agent, reason } => {
+            let unresolved = live.unresolved_questions().filter(|question| question.agent == *agent).count();
             let thread = live.thread_mut(agent, "", now);
             thread.state = stopped_state(reason);
             // A clean finish needs no reason. Anything else says why it stopped.
-            thread.now = if reason == "done" { "finished. Its reply is on the desk".into() } else { reason.chars().take(80).collect() };
+            thread.now = if unresolved > 0 {
+                format!("finished. {unresolved} question{} unresolved", if unresolved == 1 { "" } else { "s" })
+            } else if reason == "done" {
+                "finished. Its reply is on the desk".into()
+            } else {
+                reason.chars().take(80).collect()
+            };
             if reason != "done" {
                 push_block(thread, Block::Note { text: format!("stopped. {reason}") }, now);
             }
@@ -464,6 +498,34 @@ pub fn reduce(live: &mut Live, event: &Event, now: Instant) {
             push_block(thread, Block::SignOff { id: id.clone(), title: title.clone(), detail: detail.clone(), resolved: None }, now);
             if !live.tray.iter().any(|s| s.id == *id) {
                 live.tray.push(SignOffItem { id: id.clone(), agent: agent.clone(), tool: tool.clone(), title: title.clone(), detail: detail.clone() });
+            }
+        }
+        Event::Question { id, agent, ask, default } => {
+            if !live.questions.iter().any(|question| question.id == *id) {
+                live.questions.push(RaisedQuestion { id: id.clone(), agent: agent.clone(), ask: ask.clone(), default: default.clone(), answer: None, source: None, resolved_at: None });
+            }
+            set_flag(live.thread_mut(agent, "", now), "question", true);
+            let thread = live.thread_mut(agent, "", now);
+            // The question rides on top of the work. A run that already ended stays as it stopped.
+            if thread.state.working() {
+                thread.state = AgentState::Asking;
+            }
+            thread.now = format!("asking. {}", ask.chars().take(71).collect::<String>());
+            push_block(thread, Block::Question { ask: ask.clone(), default: default.clone() }, now);
+        }
+        Event::QuestionResolved { id, answer, source, at } => {
+            let agent = live.questions.iter_mut().find(|question| question.id == *id).map(|question| {
+                question.answer = Some(answer.clone());
+                question.source = Some(source.clone());
+                question.resolved_at = Some(at.clone());
+                question.agent.clone()
+            });
+            if let Some(agent) = agent {
+                if !live.unresolved_questions().any(|question| question.agent == agent) {
+                    set_flag(live.thread_mut(&agent, "", now), "question", false);
+                }
+                let thread = live.thread_mut(&agent, "", now);
+                push_block(thread, Block::Note { text: format!("question {id} resolved by {source}. {answer}") }, now);
             }
         }
         Event::SignOffResolved { id, approved } => {
@@ -659,6 +721,9 @@ pub struct Boss {
     pub order_report: bool,
     pub clarity_open: bool,
     pub clarity_cursor: usize,
+    pub questions_open: bool,
+    pub questions_cursor: usize,
+    pub question_answer: Option<(String, Composer)>,
     pub settings_open: bool,
     pub settings_cursor: usize,
     pub settings_edit: Option<EditBox>,
@@ -706,10 +771,11 @@ pub enum Effect {
     NewShift,
     ReloadTheme,
     SetPrivate(bool),
-    /// Kim reads a brief. With a goal he keeps going until its check passes.
+    /// Chuma reads a brief. With a goal he keeps going until its check passes.
     StartPlan { brief: String, goal: bool },
     /// The boss answered the questions, or took every default.
     AnswerIntake { text: String },
+    ResolveQuestion { id: String, answer: String, source: String },
     ApproveOrder,
     RejectOrder { note: String },
     MergeUnit(usize),
@@ -789,6 +855,9 @@ impl Model {
             order_report: false,
             clarity_open: false,
             clarity_cursor: 0,
+            questions_open: false,
+            questions_cursor: 0,
+            question_answer: None,
             settings_open: false,
             settings_cursor: 0,
             settings_edit: None,
@@ -828,16 +897,14 @@ impl Model {
         self.live.notice = Some((text.into(), Instant::now()));
     }
 
-    /// Move the desk to Kim's thread, so his work on a brief is in front of the
-    /// boss. The boss's own key asked for it, so it is his change and not an event's.
-    pub fn watch_kim(&mut self, model: (String, String)) {
-        match self.live.threads.iter().position(|thread| thread.agent.0 == "kim") {
+    /// Move the desk to the foreman's thread after the boss asks for a plan.
+    pub fn watch_foreman(&mut self, id: &str, name: &str, model: (String, String)) {
+        match self.live.threads.iter().position(|thread| thread.agent.0 == id) {
             Some(index) => self.boss.cursor = index,
-            None if self.live.info.staff.iter().any(|(id, _, _)| id == "kim") => {
-                self.live.threads.push(Thread::new(AgentId::from("kim"), "Kim", &model.0, &model.1, Instant::now()));
+            None => {
+                self.live.threads.push(Thread::new(AgentId::from(id), name, &model.0, &model.1, Instant::now()));
                 self.boss.cursor = self.live.threads.len() - 1;
             }
-            None => {}
         }
         self.boss.follow = true;
         self.boss.view = View::Desk;
@@ -893,6 +960,21 @@ fn on_key(boss: &mut Boss, live: &mut Live, vp: &Viewport, key: Key, _now: Insta
             Key::Char(' ') | Key::Char('j') | Key::Down | Key::PgDn | Key::Enter | Key::Tab => boss.sheet_page += 1,
             Key::Char('k') | Key::Up | Key::PgUp => boss.sheet_page = boss.sheet_page.saturating_sub(1),
             _ => boss.sheet_open = false,
+        }
+        return vec![];
+    }
+    if let Some((_id, buffer)) = boss.question_answer.as_mut() {
+        match key {
+            Key::Esc => boss.question_answer = None,
+            Key::Enter => {
+                let (id, buffer) = boss.question_answer.take().expect("checked just above");
+                let answer = buffer.text.trim().to_string();
+                if !answer.is_empty() {
+                    boss.questions_open = false;
+                    return vec![Effect::ResolveQuestion { id, answer, source: "boss".into() }];
+                }
+            }
+            _ => edit(buffer, key),
         }
         return vec![];
     }
@@ -964,6 +1046,9 @@ fn on_key(boss: &mut Boss, live: &mut Live, vp: &Viewport, key: Key, _now: Insta
         }
         if boss.clarity_open {
             return clarity_view(boss, live, key);
+        }
+        if boss.questions_open {
+            return worker_questions(boss, live, key);
         }
     }
     match boss.mode {
@@ -1100,7 +1185,40 @@ fn toggle(boss: &mut Boss, live: &mut Live, plan: &Plan, id: &str) {
     boss.order_out.extend(gone);
 }
 
-/// The clarity gate. Every question, with Kim's default beside it.
+fn worker_questions(boss: &mut Boss, live: &mut Live, key: Key) -> Vec<Effect> {
+    boss.pending.push(key);
+    let matched = boss.keymap.match_chord(Section::Clarity, &boss.pending);
+    boss.pending.clear();
+    let Match::Hit(chord) = matched else { return vec![] };
+    let open: Vec<RaisedQuestion> = live.unresolved_questions().cloned().collect();
+    match chord.action {
+        Action::Down | Action::Up => {
+            boss.questions_cursor = match chord.action {
+                Action::Down => (boss.questions_cursor + 1).min(open.len().saturating_sub(1)),
+                _ => boss.questions_cursor.saturating_sub(1),
+            };
+        }
+        Action::AcceptDefaults => {
+            if let Some(question) = open.get(boss.questions_cursor) {
+                boss.questions_open = false;
+                return vec![Effect::ResolveQuestion { id: question.id.clone(), answer: question.default.clone(), source: "boss_default".into() }];
+            }
+        }
+        Action::Reply => {
+            if let Some(question) = open.get(boss.questions_cursor) {
+                boss.question_answer = Some((question.id.clone(), Composer::default()));
+            }
+        }
+        Action::Close => {
+            boss.questions_open = false;
+            boss.question_answer = None;
+        }
+        _ => {}
+    }
+    vec![]
+}
+
+/// The clarity gate. Every question, with Chuma's default beside it.
 fn clarity_view(boss: &mut Boss, live: &mut Live, key: Key) -> Vec<Effect> {
     boss.pending.push(key);
     let matched = boss.keymap.match_chord(Section::Clarity, &boss.pending);
@@ -1217,7 +1335,7 @@ fn command_mode(boss: &mut Boss, live: &mut Live, key: Key) -> Vec<Effect> {
 
 pub(crate) const COMMANDS: &[(&str, &str)] = &[
     ("q", "quit, even if someone is working"),
-    ("agent", "who to talk to. :agent kim"),
+    ("agent", "who to talk to. :agent chuma"),
     ("model", "model for this thread. :model glm-5.4"),
     ("effort", "effort for this thread. :effort high"),
     ("persona", "persona weight, 0.0 to 1.0"),
@@ -1843,6 +1961,16 @@ fn shared(boss: &mut Boss, live: &mut Live, vp: &Viewport, action: Action) -> Ve
                 vec![]
             } else {
                 notice(live, "no questions are open")
+            }
+        }
+        Action::WorkerQuestions => {
+            if live.unresolved_questions().next().is_some() {
+                boss.questions_open = true;
+                boss.questions_cursor = 0;
+                boss.view = View::Desk;
+                vec![]
+            } else {
+                notice(live, "no worker questions are unresolved")
             }
         }
         Action::Settings => {

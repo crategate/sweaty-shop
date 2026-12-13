@@ -3,7 +3,7 @@
 //!
 //! Validation is a pure function. An order reaches the boss only after it has
 //! no problems, so a bad plan cannot be approved.
-//! [shelf: .agents/work-modes] [shelf: .agents/determinism]
+//! [shelf: sweaty-shop/manual/work-modes] [shelf: sweaty-shop/manual/determinism]
 
 use serde::{Deserialize, Serialize};
 
@@ -101,6 +101,36 @@ impl Check {
     }
 }
 
+fn default_context_tokens() -> usize {
+    2_000
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct UnitContext {
+    #[serde(default)]
+    pub pieces: Vec<String>,
+    #[serde(default)]
+    pub skills: Vec<String>,
+    #[serde(default)]
+    pub dependencies: Vec<String>,
+    #[serde(default)]
+    pub files: Vec<String>,
+    #[serde(default = "default_context_tokens")]
+    pub max_tokens: usize,
+}
+
+impl UnitContext {
+    pub fn is_empty(&self) -> bool {
+        self.pieces.is_empty() && self.skills.is_empty() && self.dependencies.is_empty() && self.files.is_empty()
+    }
+}
+
+impl Default for UnitContext {
+    fn default() -> Self {
+        Self { pieces: Vec::new(), skills: Vec::new(), dependencies: Vec::new(), files: Vec::new(), max_tokens: default_context_tokens() }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Unit {
     pub id: String,
@@ -127,6 +157,9 @@ pub struct Unit {
     /// Anything touching keys, money, auth, or chain goes to Vex.
     #[serde(default)]
     pub sensitive: bool,
+    /// Named context for this unit and its fresh review stages.
+    #[serde(default)]
+    pub context: UnitContext,
 }
 
 /// What happens to a verified unit's branch.
@@ -233,7 +266,7 @@ fn unit_id_ok(id: &str) -> bool {
 ///
 /// `kinds` are the kinds the router knows and `staff` the profiles on the
 /// payroll. Anything else in a unit is a problem.
-pub fn validate(order: &WorkOrder, kinds: &[String], staff: &[String]) -> Report {
+pub fn validate(order: &WorkOrder, kinds: &[String], staff: &crate::staff::Staff) -> Report {
     let mut report = Report::default();
     let mut problem = |unit: Option<String>, text: String| report.problems.push(Problem { unit, text });
     let mut warning = |unit: Option<String>, text: String| report.warnings.push(Problem { unit, text });
@@ -279,7 +312,7 @@ pub fn validate(order: &WorkOrder, kinds: &[String], staff: &[String]) -> Report
                 if criterion.trim().is_empty() {
                     problem(id.clone(), "A judged check with no criterion".into());
                 } else {
-                    warning(id.clone(), "The check is a judgment. Kim proposes a command to replace it".into());
+                    warning(id.clone(), "The check is a judgment. Chuma proposes a command to replace it".into());
                 }
             }
         }
@@ -288,20 +321,33 @@ pub fn validate(order: &WorkOrder, kinds: &[String], staff: &[String]) -> Report
                 problem(id.clone(), format!("{file} is outside the project"));
             }
         }
+        if unit.context.max_tokens == 0 || unit.context.max_tokens > 8_000 {
+            problem(id.clone(), "The context token ceiling must be from 1 to 8000".into());
+        }
+        for path in unit.context.pieces.iter().chain(&unit.context.skills).chain(&unit.context.files) {
+            if path.starts_with('/') || path.split('/').any(|part| part == "..") {
+                problem(id.clone(), format!("Context path {path} is outside its root"));
+            }
+        }
+        for dependency in &unit.context.dependencies {
+            if !unit.depends_on.contains(dependency) {
+                problem(id.clone(), format!("Context dependency {dependency} is not in depends_on"));
+            }
+        }
         if !kinds.iter().any(|kind| kind == &unit.kind) {
             problem(id.clone(), format!("{} is not a kind the router knows", unit.kind));
         }
         if !(0.0..=1.0).contains(&unit.persona) {
             problem(id.clone(), "The persona weight is not between 0.0 and 1.0".into());
         }
-        if !staff.iter().any(|who| who == &unit.lead) {
+        if staff.get(&unit.lead).is_none() {
             problem(id.clone(), format!("{} is not on the payroll, so nobody accepts this unit", unit.lead));
         }
-        if unit.polish && !staff.iter().any(|who| who == "peter") {
-            problem(id.clone(), "It is marked polish and Peter is not on the payroll to try to break it".into());
+        if unit.polish && staff.role("qa").is_none() {
+            problem(id.clone(), "It is marked polish and no active profile has role qa".into());
         }
-        if unit.sensitive && !staff.iter().any(|who| who == "vex") {
-            problem(id.clone(), "It is marked sensitive and Vex is not on the payroll to audit it".into());
+        if unit.sensitive && staff.role("security").is_none() {
+            problem(id.clone(), "It is marked sensitive and no active profile has role security".into());
         }
         for dep in &unit.depends_on {
             if dep == &unit.id {
@@ -404,7 +450,7 @@ impl Default for Progress {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Status {
-    /// Kim wrote it and nobody has priced it finally.
+    /// Chuma wrote it and nobody has priced it finally.
     #[default]
     Draft,
     /// Waiting on the boss.
@@ -542,8 +588,10 @@ pub fn card(unit: &Unit, goal: &str, finding: Option<&str>) -> String {
     if !unit.depends_on.is_empty() {
         text.push_str(&format!("Done before this one: {}\n", unit.depends_on.join(", ")));
     }
-    text.push_str("\nRun the check yourself before you say you are done. Nobody can answer a question while you work. Out of scope means stop and say so. A command the policy refuses stays refused, so carry on with what you can run.\n");
+    text.push_str("\nRun the check yourself before you say you are done. A question the card cannot answer goes to the question tool with the default you will use, and you carry on with that default. Out of scope means stop and say so. A command the policy refuses stays refused, so carry on with what you can run.\n");
     text.push_str("\nYour working tree already holds everything from the units done before this one. Stay in it. Do not read the git history, other branches, or anything outside it.\n");
+    // One line, and only when there is one. The foreman's journal collects them.
+    text.push_str("\nIf a step of this unit could have been a script, or the card left you guessing, end with one line that starts with NOTES: and says what. A unit that ran clean ends without one.\n");
     if let Some(finding) = finding {
         text.push_str(&format!("\nA reviewer reopened this unit with this finding. Fix it, then run the check again.\n{finding}\n"));
     }
@@ -565,9 +613,10 @@ mod tests {
             kind: "code".into(),
             size: Size::M,
             persona: 0.0,
-            lead: "kim".into(),
+            lead: "chuma".into(),
             polish: false,
             sensitive: false,
+            context: Default::default(),
         }
     }
 
@@ -579,8 +628,8 @@ mod tests {
         ["code", "test", "review", "design"].iter().map(|k| k.to_string()).collect()
     }
 
-    fn staff() -> Vec<String> {
-        ["kim", "grace", "peter", "vex"].iter().map(|k| k.to_string()).collect()
+    fn staff() -> crate::staff::Staff {
+        crate::staff::tests::fixture()
     }
 
     #[test]
@@ -660,6 +709,8 @@ mod tests {
         assert!(text.contains("cargo test"));
         assert!(text.contains("Done before this one: lex"));
         assert!(text.contains("It panics on empty input"));
+        assert!(text.contains("goes to the question tool with the default"), "a contractor learns how to raise a question");
+        assert!(text.contains("starts with NOTES:"), "and how to leave one line of friction for the foreman");
         assert_eq!(Check::Judge { criterion: "reads well".into() }.text(), "reads well");
         assert!(Check::Command { argv: vec!["echo".into(), "a b".into()], cwd: "src".into() }.text().contains(r#"(in src) echo "a b""#));
     }

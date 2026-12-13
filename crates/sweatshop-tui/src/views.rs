@@ -2,7 +2,7 @@
 //!
 //! Anything that floats, a hint, a notice, the tray, a picker, the cheatsheet,
 //! is drawn inside the transcript's rectangle. Nothing the boss did not key can
-//! reach the composer. [shelf: .agents/views-and-hotkeys]
+//! reach the composer. [shelf: sweaty-shop/manual/views-and-hotkeys]
 
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
@@ -40,6 +40,16 @@ pub(crate) fn wave(now: Instant, ms: u64) -> f32 {
     0.5 - 0.5 * (std::f64::consts::TAU * elapsed / ms as f64).cos() as f32
 }
 
+/// Two swells and a long rest, once every `ms`. A knock at the door, and only
+/// for a question the boss has not seen. Zero for most of the period.
+pub(crate) fn knock(now: Instant, ms: u64) -> f32 {
+    let start = *START.get_or_init(Instant::now);
+    let elapsed = now.saturating_duration_since(start).as_millis() as f64;
+    let phase = (elapsed % ms as f64) / ms as f64;
+    let swell = |at: f64, width: f64| if (0.0..width).contains(&at) { 1.0 - (2.0 * at / width - 1.0).abs() } else { 0.0 };
+    (swell(phase, 0.14) + swell(phase - 0.28, 0.14)) as f32
+}
+
 /// One wave in five steps, for a fade. 0 is fresh and 1 is finished.
 pub(crate) fn fade(now: Instant, since: Instant, ms: u64) -> f32 {
     let age = now.saturating_duration_since(since).as_millis() as u64;
@@ -61,6 +71,8 @@ pub(crate) fn state_color(state: AgentState, t: &Theme, now: Instant, reduce_mot
         AgentState::Running => blend(steady, t.bg, 0.75 - 0.65 * wave(now, 2400)),
         // An orange pulse.
         AgentState::NeedsYou => blend(steady, t.bg, 0.8 - 0.7 * wave(now, 900)),
+        // A double knock in violet. It rests, dips twice, and rests again.
+        AgentState::Asking => blend(steady, t.bg, 0.9 - 0.8 * knock(now, 2600)),
         // A red blink.
         AgentState::Stalled => {
             if wave(now, 800) < 0.5 {
@@ -78,6 +90,7 @@ pub(crate) fn state_word_color(state: AgentState, t: &Theme) -> Color {
     match state {
         AgentState::Running => t.running,
         AgentState::NeedsYou => t.warn,
+        AgentState::Asking => t.ask,
         AgentState::Stalled => t.error,
         AgentState::Benched => t.wait,
         AgentState::Idle | AgentState::Done => t.dim,
@@ -447,6 +460,16 @@ fn wrap_block(block: &Block, width: usize, t: &Theme) -> Wrapped {
             }
             out
         }
+        Block::Question { ask, default } => {
+            let mut out = wrap_spans(
+                &[Span::styled("asking     ", fg(t.ask)), Span::styled(clean(ask), fg(t.emphasis))],
+                width,
+                Span::styled("  ", fg(t.dim)),
+                Span::styled("            ", fg(t.dim)),
+            );
+            out.extend(wrap(&format!("going with  {}", clean(default)), fg(t.dim), width, "    ", "    "));
+            out
+        }
         Block::Note { text } => wrap(&clean(text), fg(t.dim), width, "  ", "  "),
     }
 }
@@ -518,7 +541,7 @@ fn wrap_live(thread: &Thread, width: usize, t: &Theme, now: Instant, reduce_moti
         merged.push(span);
     }
     let mut out = wrap_spans(&merged, width, Span::styled("  ", fg(t.dim)), Span::styled("  ", fg(t.dim)));
-    if thread.state == AgentState::Running && (reduce_motion || wave(now, 1060) < 0.5) {
+    if thread.state.working() && (reduce_motion || wave(now, 1060) < 0.5) {
         if let Some(last) = out.lines.last_mut() {
             last.spans.push(Span::styled(" ", Style::new().bg(t.running).fg(t.bg)));
         }
@@ -534,6 +557,7 @@ fn block_matches(block: &Block, needle: &str) -> bool {
         Block::Tool { tool, summary, .. } => contains(tool, needle) || contains(summary, needle),
         Block::File { path, .. } => contains(path, needle),
         Block::SignOff { title, detail, .. } => contains(title, needle) || contains(detail, needle),
+        Block::Question { ask, default } => contains(ask, needle) || contains(default, needle),
     }
 }
 
@@ -560,7 +584,7 @@ fn hello(boss: &Boss, live: &Live, t: &Theme) -> Vec<Line<'static>> {
         Line::from(""),
         Line::from(vec![key(Action::Insert), text("write a brief")]),
         Line::from(vec![key(Action::Send), text("send it. Esc leaves insert first")]),
-        Line::from(vec![key(Action::Command), text("commands. :agent kim talks to the foreman")]),
+        Line::from(vec![key(Action::Command), text("commands. :agent chuma talks to the foreman")]),
         Line::from(vec![key(Action::Plan), text("turn the draft into a work order")]),
         Line::from(vec![key(Action::Settings), text("settings and API keys")]),
         Line::from(vec![key(Action::Catwalk), text("every agent live")]),
@@ -817,7 +841,7 @@ fn gutter(frame: &mut Frame, rect: Rect, rows: &[usize], boss: &Boss, live: &Liv
         let room = width.saturating_sub(2 + FLOOR_NAME + FLOOR_STATE);
         let mut spans = vec![bar, name, Span::raw(" "), word];
         if room >= 8 {
-            spans.push(Span::styled(clip(&thread.now, room - 1), fg(if thread.state == AgentState::Running { t.text } else { t.dim })));
+            spans.push(Span::styled(clip(&thread.now, room - 1), fg(if thread.state.working() { t.text } else { t.dim })));
         }
         let mut line = Line::from(cut(spans, width));
         if focus && row == boss.floor_cursor {
@@ -978,6 +1002,10 @@ pub(crate) fn status(frame: &mut Frame, rect: Rect, boss: &Boss, live: &Live, t:
     if live.proposal.is_none() && live.intake.as_ref().is_some_and(|intake| !intake.open().is_empty()) {
         right.push(Span::styled(" questions ", fg(t.warn).add_modifier(Modifier::BOLD)));
     }
+    let unresolved = live.unresolved_questions().count();
+    if unresolved > 0 {
+        right.push(Span::styled(format!(" {unresolved} worker questions "), fg(t.ask).add_modifier(Modifier::BOLD)));
+    }
     if let Some(plan) = live.plan.as_ref().filter(|plan| plan.status == sweatshop_core::workorder::Status::Running) {
         let counts = plan.counts();
         let done = counts[4] + counts[7];
@@ -1046,6 +1074,9 @@ fn overlays(frame: &mut Frame, rect: Rect, room: Rect, boss: &Boss, live: &Live,
     }
     if boss.clarity_open {
         crate::popups::clarity(frame, room, boss, live, t);
+    }
+    if boss.questions_open {
+        crate::popups::worker_questions(frame, room, boss, live, t);
     }
     if boss.settings_open {
         crate::popups::settings(frame, room, boss, live, t);
@@ -1254,7 +1285,7 @@ mod tests {
         let keymap = Keymap::load(&paths).unwrap();
         std::mem::forget(dir);
         let now = Instant::now();
-        let mut live = Live { threads: vec![], tray: Vec::new(), notice: None, info: Default::default(), shift: "shift-18f3a2b4c9d1e-03".into(), private: false, landed: None, intake: None, proposal: None, plan: None, goal: None };
+        let mut live = Live { threads: vec![], questions: vec![], tray: Vec::new(), notice: None, info: Default::default(), shift: "shift-18f3a2b4c9d1e-03".into(), private: false, landed: None, intake: None, proposal: None, plan: None, goal: None };
         live.info.project = "demo".into();
         Model::new(keymap, live, now, "solarized-light", "solarized-dark")
     }
@@ -1320,6 +1351,46 @@ mod tests {
         assert!(composer_and_status_are_intact(&rows), "{rows:#?}");
         assert_eq!(model.boss.composer.text, "half typed", "a stream never touches the draft");
         assert_eq!(rows[23].contains("INSERT"), true);
+    }
+
+    #[test]
+    fn a_raised_question_shows_on_the_desk_and_the_floor_without_touching_the_boss() {
+        let mut model = model();
+        model.boss.mode = Mode::Insert;
+        model.boss.composer.insert("half typed");
+        let now = Instant::now();
+        model.reduce(&Event::AgentStarted { agent: "c-001".into(), model: "glm-5.4".into(), effort: "high".into(), persona: 0.0 }, now);
+        model.reduce(&Event::Question { id: "q1".into(), agent: "c-001".into(), ask: "Does the ledger count a rerun?".into(), default: "Yes, as its own line".into() }, now);
+        let rows = draw(&mut model, 120, 24);
+        assert!(rows.iter().any(|row| row.contains("asking") && row.contains("Does the ledger count a rerun?")), "the question. {rows:#?}");
+        assert!(rows.iter().any(|row| row.contains("going with  Yes, as its own line")), "and the default it went on with. {rows:#?}");
+        assert!(rows.iter().any(|row| row.contains("C-001") && row.contains("asking")), "the floor row carries the word. {rows:#?}");
+        assert_eq!(model.boss.composer.text, "half typed", "a question never touches the draft");
+        assert!(composer_and_status_are_intact(&rows), "{rows:#?}");
+        assert!(rows[23].contains("INSERT"), "{rows:#?}");
+    }
+
+    #[test]
+    fn a_question_knocks_twice_and_then_rests() {
+        let t = theme();
+        for name in ["solarized-light", "solarized-dark", "dracula"] {
+            let theme = Theme::load(&sweatshop_core::config::Paths::detect(), name).unwrap();
+            assert_eq!(state_word_color(AgentState::Asking, &theme), theme.ask);
+            for other in [theme.warn, theme.error, theme.wait, theme.running] {
+                assert_ne!(theme.ask, other, "{name}: a question is its own color, not one of the four already on the floor");
+            }
+        }
+        assert_eq!(state_word_color(AgentState::Asking, &t), t.ask, "a question has a color of its own, beside the orange of needs you");
+        assert_ne!(t.ask, t.warn);
+        let start = *START.get_or_init(Instant::now);
+        let at = |ms: u64| start + Duration::from_millis(ms);
+        let near = |a: f32, b: f32| (a - b).abs() < 1e-3;
+        assert!(near(knock(at(0), 2600), 0.0) && near(knock(at(182), 2600), 1.0) && near(knock(at(364), 2600), 0.0), "the first swell rises and closes");
+        assert!(near(knock(at(910), 2600), 1.0), "the second lands at 0.35 of the period");
+        assert!(knock(at(1_500), 2600) == 0.0 && knock(at(2_599), 2600) == 0.0, "then it rests, and the word sits still");
+        // With motion off the word keeps its color and nothing moves.
+        assert_eq!(state_color(AgentState::Asking, &t, at(182), true), t.ask);
+        assert_ne!(state_color(AgentState::Asking, &t, at(182), false), t.ask, "and with it on, the swell is a change of color");
     }
 
     #[test]
@@ -1410,7 +1481,7 @@ mod tests {
     }
 
     /// A waiting order with two units and one card.
-    fn order() -> (sweatshop_core::kim::Proposal, sweatshop_core::workorder::Plan) {
+    fn order() -> (sweatshop_core::planning::Proposal, sweatshop_core::workorder::Plan) {
         use sweatshop_core::workorder::{Ceiling, Check, Merge, Priced, Plan, Stage, Status, WorkOrder};
         use sweatshop_core::router::Pick;
         let units: Vec<sweatshop_core::workorder::Unit> = ["a", "b"]
@@ -1425,9 +1496,10 @@ mod tests {
                 kind: "code".into(),
                 size: sweatshop_core::workorder::Size::M,
                 persona: 0.0,
-                lead: "kim".into(),
+                lead: "chuma".into(),
                 polish: false,
                 sensitive: false,
+                context: Default::default(),
             })
             .collect();
         let order = WorkOrder { goal: "Ship the parser".into(), units, ceiling: Ceiling { credits: 30.0, usd: 0.0, turns: 72, minutes: 60 }, merge: Merge::Ask, risks: vec!["A cycle in the grammar".into()] };
@@ -1435,9 +1507,9 @@ mod tests {
         let mut plan = Plan::new(order, Status::Waiting);
         plan.price_from(&lines);
         let windows = vec![sweatshop_core::budget::Windows { provider: "zai".into(), five_hour: sweatshop_core::budget::Window { used: 0.0, quota: 12_000.0, frees: None }, weekly: None }];
-        let proposal = sweatshop_core::kim::Proposal {
+        let proposal = sweatshop_core::planning::Proposal {
             brief: "Build a parser".into(),
-            intake: sweatshop_core::kim::Intake { goal: "Ship the parser".into(), ..Default::default() },
+            intake: sweatshop_core::planning::Intake { goal: "Ship the parser".into(), ..Default::default() },
             plan: plan.clone(),
             lines,
             card: sweatshop_core::budget::Card { credits: 15.0, usd: 0.0, per_model: vec![], windows, night_credits: 7.5, pauses: vec!["b".into()] },
@@ -1503,9 +1575,9 @@ mod tests {
     fn the_clarity_gate_lists_each_question_with_its_default() {
         use sweatshop_core::event::Event;
         let mut model = model();
-        let intake = sweatshop_core::kim::Intake {
+        let intake = sweatshop_core::planning::Intake {
             goal: "Ship the parser".into(),
-            open_questions: vec![sweatshop_core::kim::Question { id: "q1".into(), ask: "Which grammar?".into(), default: "EBNF".into(), answer: None }, sweatshop_core::kim::Question { id: "q2".into(), ask: "Who reads it?".into(), default: "The CLI only".into(), answer: None }],
+            open_questions: vec![sweatshop_core::planning::Question { id: "q1".into(), ask: "Which grammar?".into(), default: "EBNF".into(), answer: None }, sweatshop_core::planning::Question { id: "q2".into(), ask: "Who reads it?".into(), default: "The CLI only".into(), answer: None }],
             ..Default::default()
         };
         model.reduce(&Event::Intake { json: serde_json::to_value(&intake).unwrap() }, Instant::now());

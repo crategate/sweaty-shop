@@ -5,7 +5,7 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 use tokio::sync::broadcast;
 
-/// Who did it. A staff profile id such as `kim`, or a contractor badge such as `c-001`.
+/// Who did it. A staff profile id such as `chuma`, or a contractor badge such as `c-001`.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 pub struct AgentId(pub String);
 
@@ -107,6 +107,15 @@ impl std::fmt::Display for Charge {
     }
 }
 
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct JevRecord {
+    pub question: String,
+    #[serde(default)]
+    pub outcome: Option<f64>,
+    #[serde(default)]
+    pub confidence: Option<f64>,
+}
+
 /// Everything that happens. Variants without `skip` are persisted to the shift
 /// log. The delta and heartbeat variants are live only, they are coalesced into
 /// the [`Event::Assistant`] record that follows them.
@@ -179,6 +188,20 @@ pub enum Event {
         id: String,
         approved: bool,
     },
+    /// An agent raised a question while it worked. Nobody answers while it
+    /// works, so it carries the default the agent went on with.
+    Question {
+        id: String,
+        agent: AgentId,
+        ask: String,
+        default: String,
+    },
+    QuestionResolved {
+        id: String,
+        answer: String,
+        source: String,
+        at: String,
+    },
     Flag {
         agent: AgentId,
         flag: String,
@@ -199,6 +222,14 @@ pub enum Event {
         questions: usize,
         ms: u64,
         cached: bool,
+        #[serde(default)]
+        records: Vec<JevRecord>,
+        #[serde(default)]
+        content_hash: String,
+        #[serde(default)]
+        unit_kind: String,
+        #[serde(default)]
+        charge: Option<Charge>,
     },
     Notice {
         text: String,
@@ -253,6 +284,7 @@ impl Event {
             | AgentStarted { agent, .. }
             | AgentStopped { agent, .. }
             | SignOff { agent, .. }
+            | Question { agent, .. }
             | Flag { agent, .. }
             | Usage { agent, .. }
             | Jev { agent, .. }
@@ -261,7 +293,7 @@ impl Event {
             | ToolArgsDelta { agent, .. }
             | Heartbeat { agent } => agent,
             Notice { .. } | WorkOrder { .. } | Intake { .. } | Goal { .. }
-            | SignOffResolved { .. } | Idle => return None,
+            | SignOffResolved { .. } | QuestionResolved { .. } | Idle => return None,
         })
     }
 

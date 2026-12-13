@@ -72,11 +72,22 @@ pub enum JevError {
     Http(u16, String),
     #[error("Jev bad response. {0}")]
     Bad(String),
+    /// The one refusal that comes before anything else. A shape can be missed.
+    /// The boss's own key, by value, cannot be.
+    #[error("refused. The state holds one of the boss's keys")]
+    KnownSecret,
 }
 
 #[derive(Debug, thiserror::Error)]
 #[error("{0}")]
 pub struct ScrubBlocked(pub String);
+
+pub struct JevOutcome {
+    pub answers: BTreeMap<String, Answer>,
+    pub report: scrub::ScrubReport,
+    pub cached: bool,
+    pub content_hash: String,
+}
 
 pub struct JevClient {
     http: reqwest::Client,
@@ -87,6 +98,8 @@ pub struct JevClient {
     timeout: Duration,
     enabled: bool,
     cache: Mutex<HashMap<String, String>>,
+    /// The loaded keys, by value. A state holding one never leaves, whatever its shape.
+    known: crate::secrets::Secrets,
 }
 
 #[derive(Deserialize)]
@@ -96,7 +109,7 @@ struct RawResponse {
 }
 
 impl JevClient {
-    pub fn new(http: reqwest::Client, cfg: &crate::config::JevSection, key: Option<Secret>) -> Self {
+    pub fn new(http: reqwest::Client, cfg: &crate::config::JevSection, key: Option<Secret>, known: crate::secrets::Secrets) -> Self {
         JevClient {
             http,
             url: cfg.url.clone(),
@@ -106,6 +119,7 @@ impl JevClient {
             timeout: Duration::from_millis(cfg.timeout_ms),
             enabled: cfg.enabled,
             cache: Mutex::new(HashMap::new()),
+            known,
         }
     }
 
@@ -115,13 +129,26 @@ impl JevClient {
 
     /// Ask many atomic questions about one state.
     ///
-    /// The state is scrubbed first. Every key-shaped value is replaced before
-    /// anything leaves this machine.
+    /// A state holding one of the loaded keys is refused outright, before it is
+    /// cached, scrubbed, or sent. Everything else is scrubbed first, so every
+    /// key-shaped value is replaced before anything leaves this machine.
     pub async fn ask(
         &self,
         state: &str,
         questions: &BTreeMap<String, Question>,
     ) -> Result<(BTreeMap<String, Answer>, scrub::ScrubReport), JevError> {
+        let got = self.ask_detailed(state, questions).await?;
+        Ok((got.answers, got.report))
+    }
+
+    pub async fn ask_detailed(
+        &self,
+        state: &str,
+        questions: &BTreeMap<String, Question>,
+    ) -> Result<JevOutcome, JevError> {
+        if self.known.contains(state) {
+            return Err(JevError::KnownSecret);
+        }
         if !self.enabled {
             return Err(JevError::Disabled);
         }
@@ -129,17 +156,18 @@ impl JevClient {
             return Err(JevError::NoKey(self.key_env.clone()));
         };
         let report = scrub::scrub(state);
+        let content_hash = format!("{:x}", Sha256::digest(report.clean.as_bytes()));
         let body = serde_json::json!({ "model": self.model, "state": report.clean, "questions": questions });
         let cache_key = format!("{:x}", Sha256::digest(body.to_string().as_bytes()));
         if let Some(hit) = self.cache.lock().ok().and_then(|c| c.get(&cache_key).cloned()) {
-            return Ok((parse(&hit)?, report));
+            return Ok(JevOutcome { answers: parse(&hit)?, report, cached: true, content_hash });
         }
         let raw = self.send(&body, key).await?;
         let answers = parse(&raw)?;
         if let Ok(mut c) = self.cache.lock() {
             c.insert(cache_key, raw);
         }
-        Ok((answers, report))
+        Ok(JevOutcome { answers, report, cached: false, content_hash })
     }
 
     /// One TRUE or FALSE question. Returns the probability that it is true.
@@ -196,14 +224,24 @@ impl JevTool {
         for (i, q) in questions.iter().enumerate() {
             map.insert(i.to_string(), Question::noul(*q));
         }
-        match ctx.shop.jev.ask(state, &map).await {
-            Ok((answers, report)) => {
+        let unit_kind = args["unit_kind"].as_str().unwrap_or("").chars().take(80).collect::<String>();
+        match ctx.shop.jev.ask_detailed(state, &map).await {
+            Ok(got) => {
+                let (answers, report) = (&got.answers, &got.report);
                 let ms = started.elapsed().as_millis() as u64;
                 ctx.bus.publish(crate::event::Event::Jev {
                     agent: ctx.agent.clone(),
                     questions: questions.len(),
                     ms,
-                    cached: false,
+                    cached: got.cached,
+                    records: questions.iter().enumerate().map(|(i, q)| crate::event::JevRecord {
+                        question: scrub::scrub(q).clean,
+                        outcome: answers.get(&i.to_string()).and_then(|a| a.noul.or(a.score)),
+                        confidence: answers.get(&i.to_string()).and_then(|a| a.confidence),
+                    }).collect(),
+                    content_hash: got.content_hash,
+                    unit_kind,
+                    charge: None,
                 });
                 let mut out = String::new();
                 for (i, q) in questions.iter().enumerate() {
@@ -235,7 +273,8 @@ crate::tools::tool!(
         "type": "object",
         "properties": {
             "state": {"type": "string", "description": "The text to judge."},
-            "questions": {"type": "array", "items": {"type": "string"}, "description": "Yes or no questions, one fact each."}
+            "questions": {"type": "array", "items": {"type": "string"}, "description": "Yes or no questions, one fact each."},
+            "unit_kind": {"type": "string", "description": "Optional Work Order unit kind for deterministic reporting."}
         },
         "required": ["state", "questions"]
     })
@@ -269,5 +308,44 @@ mod tests {
     fn near_half_is_not_true() {
         let a = Answer { noul: Some(0.52), ..Default::default() };
         assert!(!a.is_true(0.75), "a coin flip is never acted on");
+    }
+
+    /// A client with no key and Jev switched off. It never reaches the network,
+    /// so which error comes back says which guard fired first.
+    fn offline(known: crate::secrets::Secrets) -> JevClient {
+        let cfg = crate::config::JevSection { enabled: false, url: String::new(), model: String::new(), key_env: "NONE".into(), timeout_ms: 1 };
+        JevClient::new(reqwest::Client::new(), &cfg, None, known)
+    }
+
+    #[tokio::test]
+    async fn a_state_holding_one_of_the_boss_keys_is_refused_before_anything_else() {
+        // A shape no pattern knows. Only the value gives it away.
+        let known = crate::secrets::Secrets::for_test(&[("ODD_ONE", "qzvxwutsrqponmlkjihg")]);
+        let questions = BTreeMap::from([("q".to_string(), Question::noul("is this a test"))]);
+        let err = offline(known).ask("the value is qzvxwutsrqponmlkjihg, judge it", &questions).await.unwrap_err();
+        assert!(matches!(err, JevError::KnownSecret), "{err}");
+    }
+
+    #[tokio::test]
+    async fn a_cache_hit_reports_its_status_and_scrubbed_content_hash() {
+        let cfg = crate::config::JevSection { enabled: true, url: "http://127.0.0.1:1".into(), model: "jev-test".into(), key_env: "TEST".into(), timeout_ms: 1 };
+        let client = JevClient::new(reqwest::Client::new(), &cfg, Some(Secret::new("test-key".into())), crate::secrets::Secrets::default());
+        let questions = BTreeMap::from([("q".to_string(), Question::noul("is this deterministic"))]);
+        let report = scrub::scrub("a cacheable state");
+        let body = serde_json::json!({"model": client.model, "state": report.clean, "questions": questions});
+        let cache_key = format!("{:x}", Sha256::digest(body.to_string().as_bytes()));
+        client.cache.lock().unwrap().insert(cache_key, r#"{"answers":{"q":{"noul":0.9,"confidence":0.8}}}"#.into());
+        let got = client.ask_detailed("a cacheable state", &questions).await.unwrap();
+        assert!(got.cached);
+        assert_eq!(got.content_hash, format!("{:x}", Sha256::digest(b"a cacheable state")));
+        assert_eq!(got.answers["q"].noul, Some(0.9));
+    }
+
+    #[tokio::test]
+    async fn a_clean_state_still_reaches_the_ordinary_checks() {
+        let known = crate::secrets::Secrets::for_test(&[("ODD_ONE", "qzvxwutsrqponmlkjihg")]);
+        let questions = BTreeMap::from([("q".to_string(), Question::noul("is this a test"))]);
+        let err = offline(known).ask("a short value, qzvx, and nothing else", &questions).await.unwrap_err();
+        assert!(matches!(err, JevError::Disabled), "the guard is by value and whole. {err}");
     }
 }

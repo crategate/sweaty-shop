@@ -1,6 +1,6 @@
 //! The Catwalk and Micromanage. Every agent at a glance, then one agent in
 //! full. Both are dark, so a change has something to flash against.
-//! [shelf: .agents/views-and-hotkeys]
+//! [shelf: sweaty-shop/manual/views-and-hotkeys]
 
 use std::time::{Duration, Instant};
 
@@ -13,7 +13,7 @@ use similar::{DiffOp, TextDiff};
 
 use crate::highlight::{self, Token};
 use crate::keymap::{Action, Section};
-use crate::model::{AgentState, Boss, Model, Thread};
+use crate::model::{Boss, Model, Thread};
 use crate::theme::{blend, Theme};
 use crate::views::{clock, count, cut, fade, fg, fill, heat_color, inside, keys, money, pad, state_color, state_word_color, status, tint, clip};
 use crate::wrap::wrap;
@@ -54,14 +54,14 @@ fn headline(thread: &Thread, t: &Theme, now: Instant, reduce_motion: bool) -> Ve
         Span::raw(" "),
         Span::styled(clip(&thread.name, 16), fg(t.emphasis)),
         Span::styled(format!(" {} ", thread.state.word()), fg(state_word_color(thread.state, t))),
-        Span::styled(format!("  {}", clip(&thread.now, 60)), fg(if thread.state == AgentState::Running { t.text } else { t.dim })),
+        Span::styled(format!("  {}", clip(&thread.now, 60)), fg(if thread.state.working() { t.text } else { t.dim })),
     ]
 }
 
 /// Elapsed, turns against the cap, the context the provider metered, and the spend.
 fn vitals(thread: &Thread, t: &Theme, now: Instant, turn_cap: u32) -> Vec<Span<'static>> {
     let mut spans = Vec::new();
-    if thread.state == AgentState::Running {
+    if thread.state.working() {
         spans.push(Span::styled(format!(" {} ", clock(thread.elapsed(now))), fg(t.dim)));
     }
     if thread.turns > 0 {
@@ -76,7 +76,7 @@ fn vitals(thread: &Thread, t: &Theme, now: Instant, turn_cap: u32) -> Vec<Span<'
     spans
 }
 
-/// The waste flags, in words. Kim's stop rules read the same signals.
+/// The waste flags, in words. Chuma's stop rules read the same signals.
 fn flags(thread: &Thread, t: &Theme) -> Option<Span<'static>> {
     (!thread.flags.is_empty()).then(|| Span::styled(format!(" {}", thread.flags.join(", ")), fg(t.warn)))
 }
@@ -96,7 +96,7 @@ pub fn catwalk(frame: &mut Frame, model: &mut Model, t: &Theme, now: Instant) {
     vp.tiles = tiles.clone();
     vp.tile_cols = cols as usize;
 
-    let running = live.threads.iter().filter(|thread| thread.state == AgentState::Running).count();
+    let running = live.threads.iter().filter(|thread| thread.state.working()).count();
     let waiting = live.tray.len();
     let mut title = vec![
         Span::styled(" Catwalk ", Style::new().fg(t.heading).add_modifier(Modifier::BOLD)),
@@ -144,7 +144,7 @@ fn tile(frame: &mut Frame, rect: Rect, thread: &Thread, selected: bool, t: &Them
     }
     let width = inner.width as usize;
     // Three rows for what the agent is doing, then its numbers.
-    let mut lines: Vec<Line<'static>> = wrap(&thread.now, fg(if thread.state == AgentState::Running { t.text } else { t.dim }), width, "", "").lines.into_iter().take(3).collect();
+    let mut lines: Vec<Line<'static>> = wrap(&thread.now, fg(if thread.state.working() { t.text } else { t.dim }), width, "", "").lines.into_iter().take(3).collect();
     while lines.len() < 3 {
         lines.push(Line::from(""));
     }
@@ -437,7 +437,7 @@ mod tests {
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
     use crate::keymap::Keymap;
-    use crate::model::{Live, Patch};
+    use crate::model::{AgentState, Live, Patch};
 
     const PATCH: &str = "--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -10,4 +10,4 @@\n fn main() {\n-    let old = 1;\n+    let new = 2;\n }\n";
     /// A row as the pane draws it. The gutter, then the sign, then the code.
@@ -464,7 +464,7 @@ mod tests {
         thread.turns = 3;
         thread.context = 12_345;
         thread.spent = sweatshop_core::event::Charge::credits(0.5);
-        let live = Live { threads: vec![thread], tray: Vec::new(), notice: None, info: Default::default(), shift: "shift-1".into(), private: false, landed: None, intake: None, proposal: None, plan: None, goal: None };
+        let live = Live { threads: vec![thread], questions: vec![], tray: Vec::new(), notice: None, info: Default::default(), shift: "shift-1".into(), private: false, landed: None, intake: None, proposal: None, plan: None, goal: None };
         let mut model = Model::new(keymap, live, now, "solarized-light", "solarized-dark");
         model.boss.reduce_motion = false;
         model
@@ -541,9 +541,31 @@ mod tests {
         assert!(rows[23].contains("NORMAL"), "{rows:#?}");
 
         // An idle thread the boss picked never takes a tile.
-        model.live.threads.push(Thread::new("kim".into(), "Kim", "glm-5.4", "high", now));
+        model.live.threads.push(Thread::new("chuma".into(), "Chuma", "glm-5.4", "high", now));
         let _ = draw(&mut model, catwalk, 120, 24, now);
         assert_eq!(model.vp.tiles, vec![0, 1]);
+    }
+
+    #[test]
+    fn a_raised_question_is_its_own_tile_state_and_still_counts_as_running() {
+        let mut model = model();
+        let now = Instant::now();
+        let mut second = Thread::new("c-002".into(), "C-002", "glm-5.4", "high", now);
+        second.has_work = true;
+        second.started = Some(now);
+        second.state = AgentState::Asking;
+        second.now = "asking. Does the ledger count a rerun?".into();
+        model.live.threads.push(second);
+        let (rows, buffer) = draw(&mut model, catwalk, 120, 24, now);
+        let t = theme();
+        assert!(rows[0].contains("2 on the floor, 2 running"), "a question is not a stop. {rows:#?}");
+        assert!(rows.iter().any(|row| row.contains("C-002") && row.contains("asking") && row.contains("Does the ledger count a rerun?")), "{rows:#?}");
+        let violet = buffer.content().iter().filter(|cell| cell.fg == t.ask).count();
+        assert!(violet > 0, "the state is drawn in the ask color, never in another state's");
+        // Micromanage shows the agent the boss picked, so pick the one that asked.
+        model.boss.watch = 1;
+        let (rows, _) = draw(&mut model, micromanage, 120, 24, now);
+        assert!(rows.iter().any(|row| row.contains("C-002") && row.contains("asking") && row.contains("Does the ledger count a rerun?")), "micromanage shows the question. {rows:#?}");
     }
 
     #[test]

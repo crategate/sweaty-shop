@@ -11,6 +11,7 @@ pub const DEFAULT_SHOP: &str = include_str!("../../../config/shop.toml");
 #[derive(Clone, Debug, Deserialize)]
 pub struct ShopConfig {
     pub shop: ShopSection,
+    pub staff: StaffSection,
     pub agent: AgentSection,
     pub shell: ShellSection,
     pub web: WebSection,
@@ -41,6 +42,12 @@ pub struct ShopSection {
     pub max_parallel: usize,
     pub failover: bool,
     pub reduce_motion: bool,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct StaffSection {
+    /// Shelf-relative roster books. Empty means contractors only.
+    pub books: Vec<String>,
 }
 
 #[derive(Clone, Debug, Deserialize)]

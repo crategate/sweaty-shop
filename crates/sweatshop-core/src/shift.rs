@@ -262,13 +262,13 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let store = ShiftStore::create(dir.path(), Path::new("/tmp")).unwrap();
         store
-            .append(&Event::User { id: "1".into(), agent: AgentId::from("kim"), text: "hello".into(), shown: None })
+            .append(&Event::User { id: "1".into(), agent: AgentId::from("chuma"), text: "hello".into(), shown: None })
             .unwrap();
-        store.append(&Event::TextDelta { agent: AgentId::from("kim"), text: "not persisted".into() }).unwrap();
+        store.append(&Event::TextDelta { agent: AgentId::from("chuma"), text: "not persisted".into() }).unwrap();
         store
             .append(&Event::Assistant {
                 id: "2".into(),
-                agent: AgentId::from("kim"),
+                agent: AgentId::from("chuma"),
                 model: "glm-5.4".into(),
                 reasoning: "thinking".into(),
                 text: "hi".into(),

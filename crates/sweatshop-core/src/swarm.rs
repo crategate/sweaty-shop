@@ -5,7 +5,7 @@
 //! before it moves, Peter and Vex follow where the unit calls for them, and a
 //! verified unit comes back in dependency order. Every git call here is harness
 //! code. No model ever commits or merges.
-//! [shelf: .agents/work-modes]
+//! [shelf: sweaty-shop/manual/work-modes]
 
 use std::collections::HashSet;
 use std::future::Future;
@@ -25,7 +25,7 @@ use crate::agent::{self, AgentSpec, RunSummary};
 use crate::catalog::Billing;
 use crate::ctx::AppCtx;
 use crate::event::{Bus, Charge, Event};
-use crate::kim::{AUDIT, REVIEW};
+use crate::planning::{AUDIT, REVIEW};
 use crate::router::{self, Outcome, Pick};
 use crate::shift::{now, ShiftStore};
 use crate::workorder::{card, Check, Merge, Priced, Plan, Size, Stage, State, Status, Unit, MAX_ATTEMPTS};
@@ -253,7 +253,7 @@ pub struct Checked {
 /// The tools a contractor gets. Its unit is narrow, and anything wider is a
 /// walk it does not need. Live, one opened the bookshelf and the repo history
 /// before it had written a line.
-const LEAN: &[&str] = &["read", "list_dir", "search", "edit", "write", "bash"];
+const LEAN: &[&str] = &["read", "list_dir", "search", "edit", "write", "bash", "question", "jev"];
 
 /// Run a unit's check where the unit worked. The harness runs it, and its exit
 /// code is the only thing that says a unit is done.
@@ -467,6 +467,7 @@ pub async fn drive(
         tasks: JoinSet::new(),
         slots: Vec::new(),
         parked: HashSet::new(),
+        checks: std::collections::HashMap::new(),
         pending_merge: None,
         badge: next_badge,
         started,
@@ -568,6 +569,7 @@ struct Swarm {
     /// The stage each unit is running right now.
     slots: Vec<Option<Stage>>,
     parked: HashSet<usize>,
+    checks: std::collections::HashMap<usize, Checked>,
     /// An accepted unit in auto mode, waiting for the loop to bring it back.
     pending_merge: Option<usize>,
     badge: u32,
@@ -739,6 +741,11 @@ impl Swarm {
         self.plan.progress[index].cut_from.as_deref().unwrap_or("")
     }
 
+    fn unit_context(&self, unit: &Unit, path: &Path) -> Result<crate::memory::context::Materialized, String> {
+        let skills = dirs::home_dir().unwrap_or_else(|| PathBuf::from(".")).join(".agents/skills");
+        crate::memory::context::materialize(&self.shop.shelf, &skills, &self.store, unit, path)
+    }
+
     /// The card a contractor gets. Fresh context, its own worktree, nobody to ask.
     /// It comes with the commit the worktree was cut from, which the gates diff against.
     async fn work_spec(&self, index: usize, unit: &Unit, pick: &Pick) -> Result<(AgentSpec, String), String> {
@@ -758,8 +765,14 @@ impl Swarm {
             path.display(),
             branch(&unit.id)
         ));
+        let loaded = self.unit_context(unit, &path)?;
+        text.push_str(&loaded.prompt);
         let badge = format!("c-{:03}", self.badge);
-        let mut spec = agent::spec_for(&self.shop, &text, Some(&badge), pick.model.clone(), pick.effort.clone(), unit.persona, None, Vec::new()).map_err(|e| format!("{e:#}"))?;
+        let mut spec = if unit.context.is_empty() {
+            agent::spec_for(&self.shop, &text, Some(&badge), pick.model.clone(), pick.effort.clone(), unit.persona, None, Vec::new())
+        } else {
+            agent::spec_for_fresh(&self.shop, &text, Some(&badge), pick.model.clone(), pick.effort.clone(), unit.persona, None, loaded.pieces)
+        }.map_err(|e| format!("{e:#}"))?;
         spec.tools.retain(|tool| LEAN.contains(&tool.spec().name.as_str()));
         spec.scope = unit.files.iter().map(|file| path.join(file.trim_start_matches("./"))).collect();
         spec.home = path;
@@ -778,7 +791,14 @@ impl Swarm {
             _ => patch(&path, cut_from).await,
         };
         let persona = if stage == Stage::Lead { self.shop.router.kind(REVIEW).map_or(0.0, |k| k.persona) } else { 0.8 };
-        let mut spec = agent::spec_for(&self.shop, &review_prompt(stage, unit, &self.plan.order.goal, &path, &patch), Some(&line.who), pick.model.clone(), pick.effort.clone(), persona, Some(REVIEW_TURNS), Vec::new()).map_err(|e| format!("{e:#}"))?;
+        let loaded = self.unit_context(unit, &path)?;
+        let mut text = review_prompt(stage, unit, &self.plan.order.goal, &path, &patch);
+        text.push_str(&loaded.prompt);
+        let mut spec = if unit.context.is_empty() {
+            agent::spec_for(&self.shop, &text, Some(&line.who), pick.model.clone(), pick.effort.clone(), persona, Some(REVIEW_TURNS), Vec::new())
+        } else {
+            agent::spec_for_fresh(&self.shop, &text, Some(&line.who), pick.model.clone(), pick.effort.clone(), persona, Some(REVIEW_TURNS), loaded.pieces)
+        }.map_err(|e| format!("{e:#}"))?;
         spec.home = path;
         spec.readonly = true;
         spec.shown = Some(format!("{} of unit {}: {}", stage.word(), unit.id, unit.title));
@@ -836,6 +856,12 @@ impl Swarm {
             Stage::Work => self.work_done(index, &unit).await,
             _ => self.gate_done(index, stage, &unit, &summary),
         }
+        if self.plan.progress[index].state == State::Accepted {
+            if let Err(why) = self.write_result(index, &unit).await {
+                self.plan.progress[index].state = State::Stopped;
+                self.plan.progress[index].note = Some(format!("the unit passed but its result manifest could not be written. {why}"));
+            }
+        }
         // The ledger gets one line per run, with what it decided.
         if let Some(line) = self.line(index, stage) {
             self.shop.results.append(&Outcome {
@@ -848,6 +874,8 @@ impl Swarm {
                 usage: summary.usage,
                 charge: summary.charge,
                 persona: unit.persona,
+                check_kind: if unit.check.is_judge() { "judged" } else { "command" }.into(),
+                attempt: self.plan.progress[index].attempts as u32,
                 passed: match stage {
                     Stage::Work => self.plan.progress[index].cleared.contains(&Stage::Work),
                     _ => accepted,
@@ -855,6 +883,31 @@ impl Swarm {
             });
         }
         self.publish();
+    }
+
+    async fn write_result(&self, index: usize, unit: &Unit) -> Result<(), String> {
+        use crate::memory::context::{bounded_strings, CheckResult, UnitResult};
+
+        let path = worktree(&self.shop.root, &unit.id);
+        let cut_from = self.cut_from(index);
+        let changed = if cut_from.is_empty() { String::new() } else { git(&path, &["diff", "--name-only", cut_from]).await? };
+        let changed_files = changed.lines().map(str::to_string).collect::<Vec<_>>();
+        let checked = self.checks.get(&index);
+        let result = UnitResult {
+            version: 1,
+            unit: unit.id.clone(),
+            outcome: unit.outcome.clone(),
+            checks: vec![CheckResult {
+                command: unit.check.text(),
+                passed: true,
+                output: checked.map(|check| check.output.chars().take(2_000).collect()).unwrap_or_else(|| "Accepted after every required review stage.".into()),
+            }],
+            changed_files: bounded_strings(&changed_files),
+            artifacts: bounded_strings(&unit.files),
+            handoff: format!("{}. Required checks and review stages passed.", unit.outcome),
+        };
+        crate::memory::context::write_result(&self.store, &result)?;
+        Ok(())
     }
 
     /// The contractor is done. The harness runs the check.
@@ -871,6 +924,7 @@ impl Swarm {
                 self.note(format!("unit {} failed its check{}", unit.id, if state == State::Failed { ", and it is out of attempts" } else { "" }));
                 return;
             }
+            self.checks.insert(index, checked);
         }
         // A judged check is the lead's to make. A command passed. Either way the work is committed on its branch.
         match commit(&path, &unit.files, &format!("unit {}: {}", unit.id, unit.title), &self.shop.root).await {
@@ -1118,9 +1172,10 @@ mod tests {
             kind: "code_small".into(),
             size: Size::S,
             persona: 0.0,
-            lead: "kim".into(),
+            lead: "chuma".into(),
             polish: false,
             sensitive: false,
+            context: Default::default(),
         }
     }
 
@@ -1136,7 +1191,7 @@ mod tests {
                 [Stage::Work, Stage::Lead].map(|stage| Priced {
                     unit: unit.id.clone(),
                     stage,
-                    who: if stage == Stage::Lead { "kim".into() } else { String::new() },
+                    who: if stage == Stage::Lead { "chuma".into() } else { String::new() },
                     pick: Pick { model: "glm-5.4".into(), effort: "high".into(), pass: 0.9, usage: Usage::default(), charge: Charge::credits(1.0), flags: vec![] },
                 })
             })
@@ -1172,7 +1227,7 @@ mod tests {
                 if work {
                     let names: Vec<String> = spec.tools.iter().map(|tool| tool.spec().name.clone()).collect();
                     assert!(names.iter().all(|name| LEAN.contains(&name.as_str())), "a contractor carries the lean set. {names:?}");
-                    for wanted in ["read", "write", "bash"] {
+                    for wanted in ["read", "write", "bash", "question", "jev"] {
                         assert!(names.iter().any(|name| name == wanted), "a contractor can read, write, and run. {names:?}");
                     }
                     assert!(spec.scope.iter().all(|dir| dir.starts_with(&spec.home)), "a contractor may write only in its own worktree. {:?}", spec.scope);
@@ -1184,7 +1239,7 @@ mod tests {
                     RunSummary { turns: 2, charge: Charge::credits(self.credits), usage: Usage { input: 10, cached: 0, output: 5, estimated: false }, reason: "done".into(), flags: vec![], ..Default::default() }
                 } else {
                     assert!(spec.readonly, "a reviewer never writes");
-                    assert!(spec.agent.0 == "kim", "the lead runs the gate. {}", spec.agent.0);
+                    assert!(spec.agent.0 == "chuma", "the lead runs the gate. {}", spec.agent.0);
                     RunSummary { turns: 1, charge: Charge::credits(self.credits), usage: Usage { input: 10, cached: 0, output: 5, estimated: false }, reason: "done".into(), reply: self.verdict.clone(), ..Default::default() }
                 }
             })
@@ -1281,7 +1336,7 @@ mod tests {
         let plan = run_to_end(shop.clone(), store, bus, order(units.clone(), Merge::Auto, 1_000.0), lines(&units), fake).await;
         assert_eq!(plan.progress[0].state, State::Failed, "twice reopened is out of attempts. {:?}", plan.progress[0]);
         assert_eq!(plan.progress[0].attempts, MAX_ATTEMPTS);
-        assert!(plan.progress[0].note.as_deref().unwrap().contains("kim reopened it") && plan.progress[0].note.as_deref().unwrap().contains("no newline"), "{:?}", plan.progress[0].note);
+        assert!(plan.progress[0].note.as_deref().unwrap().contains("chuma reopened it") && plan.progress[0].note.as_deref().unwrap().contains("no newline"), "{:?}", plan.progress[0].note);
         assert!(!shop.root.join("r.txt").exists(), "nothing unaccepted ever reaches the boss");
     }
 

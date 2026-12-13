@@ -1,5 +1,5 @@
 //! The terminal guard. Everything the Shop turns on is turned off again on
-//! every way out, a panic included. [shelf: .agents/views-and-hotkeys]
+//! every way out, a panic included. [shelf: sweaty-shop/manual/views-and-hotkeys]
 
 use std::io::{stdout, IsTerminal, Write};
 

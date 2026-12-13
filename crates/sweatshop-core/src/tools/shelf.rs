@@ -1,5 +1,5 @@
 //! Bookshelf tools. Catalog, open, search, read. The reading path in four tools.
-//! [shelf: .agents/bookshelf]
+//! [shelf: sweaty-shop/manual/bookshelf]
 
 use std::sync::Arc;
 
