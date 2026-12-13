@@ -7,6 +7,8 @@ A local first, keyboard only, vim mode agent harness in Rust. You are the boss o
 - Plan mode with a Budget Card, goal mode with stop rules, parallel work in git worktrees
 - Routing per unit from a results ledger. No profile owns a model
 - Reads the [bookshelf](../bookshelf), a library of books with contents pages, so only the relevant pieces load. Its manual publishes there, and every shift is journaled into it
+- Deterministic shift digests, rolling journals, current project state, bounded resume capsules, filtered memory search, and explicit zcode rollout import
+- Named unit context and result manifests for collaboration without sharing whole agent conversations
 - Optional named staff live in `../bookshelf/staff/<id>/`, with a profile and a guide. An empty roster runs contractors only
 
 ## Run

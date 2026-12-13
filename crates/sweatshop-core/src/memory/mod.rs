@@ -354,7 +354,15 @@ pub fn build_digest(store: &ShiftStore, secrets: &Secrets) -> Result<Digest> {
     if let (Some(first), Some(last)) = (raw.first(), raw.last()) {
         digest.events = range(first.number, last.number);
     }
+    digest.costs = stable_charge(digest.costs);
     Ok(digest)
+}
+
+fn stable_charge(charge: Charge) -> Charge {
+    fn stable(value: f64) -> f64 {
+        if value.is_finite() { (value * 1_000_000_000.0).round() / 1_000_000_000.0 } else { value }
+    }
+    Charge { credits: stable(charge.credits), usd: stable(charge.usd) }
 }
 
 fn scrub_text(text: &str, secrets: &Secrets) -> String {
@@ -584,7 +592,7 @@ pub fn verify(data: &Path, shelf: &Path, secrets: &Secrets) -> Result<Vec<String
         let path = store.dir.join("digest.json");
         match fs::read(&path) {
             Ok(bytes) => match serde_json::from_slice::<Digest>(&bytes) {
-                Ok(saved) if saved == digest => {}
+                Ok(saved) if serde_json::to_string(&saved)? == serde_json::to_string(&digest)? => {}
                 Ok(_) => problems.push(format!("{}: digest is stale", meta.id)),
                 Err(error) => problems.push(format!("{}: invalid digest: {error}", meta.id)),
             },
@@ -713,5 +721,27 @@ mod tests {
         assert_eq!(migrated.version, SCHEMA_VERSION);
         assert!(migrated.questions.is_empty());
         assert!(migrated.checks.is_empty());
+    }
+
+    #[test]
+    fn verification_compares_serialized_digest_not_float_bits() {
+        let (dir, store, secrets) = fixture();
+        store.append(&Event::Usage {
+            agent: "c-001".into(),
+            provider: "test".into(),
+            model: "test".into(),
+            effort: "high".into(),
+            usage: Usage::default(),
+            charge: Charge { credits: 41.293673500000004, usd: 0.0 },
+        }).unwrap();
+        roll(&store, &dir.path().join("shelf"), &secrets, "project").unwrap();
+        let saved: Digest = serde_json::from_slice(&fs::read(store.dir.join("digest.json")).unwrap()).unwrap();
+        assert_eq!(saved.costs, store_cost(&store, &secrets));
+        assert_eq!(stable_charge(Charge { credits: 41.293673500000004, usd: 0.0 }).credits, 41.2936735);
+        assert!(verify(dir.path(), &dir.path().join("shelf"), &secrets).unwrap().is_empty());
+    }
+
+    fn store_cost(store: &ShiftStore, secrets: &Secrets) -> Charge {
+        build_digest(store, secrets).unwrap().costs
     }
 }

@@ -79,6 +79,6 @@ Collaboration uses deterministic packets rather than shared conversations. Chuma
 ## Gates
 
 - **Lead acceptance.** The staff lead for a unit reviews a contractor's diff in a fresh context before the unit moves.
-- **Peter.** Polished features go to him in a fresh context, where he tries to break them. Findings reopen the unit.
-- **Vex.** Anything touching keys, money, auth, or chain goes to her.
-- **Beat Peter.** A lead's record shows how many times Peter caught them. Leads check their own work first.
+- **QA role.** Polished features go to the active `qa` profile in a fresh context. Peter holds that role in the shipped roster. Findings reopen the unit.
+- **Security role.** Anything touching keys, money, auth, or chain goes to the active `security` profile. Vex holds that role in the shipped roster.
+- **Beat QA.** A lead's record shows how many times QA caught them. Leads check their own work first.

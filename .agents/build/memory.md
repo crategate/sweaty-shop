@@ -42,7 +42,7 @@ Candidates and debriefs are review queues. Only a human-reviewed edit creates ac
 - Question and resolution events joined by question id.
 - Accepted-unit manifests for harness check evidence.
 
-Corrupt JSONL lines are counted and skipped. Lists cap at 100 entries and evidence text at 2,000 characters. Event logs and imported rollouts cap at 32 MiB.
+Corrupt JSONL lines are counted and skipped. Lists cap at 100 entries and evidence text at 2,000 characters. Event logs and imported rollouts cap at 32 MiB. Generated credit and dollar totals normalize to nine decimal places so floating-point accumulation cannot make equivalent rebuilds drift; raw ledger math stays unchanged.
 
 ## Unit context and results
 
@@ -64,4 +64,4 @@ Composer drafts, queued input, and live streaming state never enter this transfo
 
 `write_atomic` writes a sibling temporary file and renames it. Identical content is left untouched. Journal rolls rebuild all shifts with the same project cwd and month, remove stale generated month parts, and retain `notes.md`.
 
-`memory::verify` rebuilds every shift digest, checks schema equality and resume caps, and scans shelf map links. Map findings include the exact README path so unrelated shelf damage stays distinguishable from shift damage.
+`memory::verify` rebuilds every shift digest, compares canonical JSON, checks resume caps, and scans shelf map links. Canonical comparison avoids false staleness when two floating-point values serialize identically. Map findings include the exact README path so unrelated shelf damage stays distinguishable from shift damage.
